@@ -255,7 +255,11 @@ class SerenaMCPFactory:
                         if "null" in types:
                             non_null_type = next(t for t in types if t != "null")
                             if isinstance(non_null_type, str):
-                                node["type"] = non_null_type
+                                if non_null_type == "integer":
+                                    node["type"] = "number"
+                                    node.setdefault("multipleOf", 1)
+                                else:
+                                    node["type"] = non_null_type
                                 node.pop(key, None)
                                 continue
                     simplified = []

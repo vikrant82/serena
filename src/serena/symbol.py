@@ -4,11 +4,13 @@ import copy
 import json
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Generic, Literal, NotRequired, Self, TypedDict, TypeVar
 
@@ -19,7 +21,7 @@ from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.ls import LSPFileBuffer
 from solidlsp.ls import ReferenceInSymbol as LSPReferenceInSymbol
 from solidlsp.ls_types import Position, SymbolKind, UnifiedSymbolInformation
-from solidlsp.ls_utils import TextUtils
+from solidlsp.ls_utils import FileUtils, PathUtils, TextUtils
 
 from .ls_manager import LanguageServerManager
 from .project import Project
@@ -1146,6 +1148,326 @@ class LanguageServerSymbolRetriever:
         lang_server = self.get_language_server(relative_path)
         path_to_unified_symbols = lang_server.request_overview(relative_path)
         return {k: [LanguageServerSymbol(us) for us in v] for k, v in path_to_unified_symbols.items()}
+
+    _IMPORT_LINE_RE = re.compile(r"^\s*(?:import\s+|from\s+\S+\s+import\b)")
+    _MAX_CALL_SITE_SNIPPET_CHARS = 200
+
+    def resolve_symbol_position(
+        self,
+        relative_file_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+    ) -> tuple[int, int]:
+        """
+        Resolve a 0-based ``(line, column)`` selection coordinate within ``relative_file_path``
+        from either ``name_path`` or explicit ``(line, column)``.
+
+        Invariants:
+        - ``name_path`` takes precedence when non-empty and resolves the symbol's identifier start.
+        - Returned ``(line, column)`` coordinates are always non-negative 0-based integers.
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` if neither ``name_path`` nor both ``(line, column)`` are provided,
+          if ``line`` or ``column`` is negative, if no language server covers ``relative_file_path``,
+          or if ``name_path`` fails to resolve uniquely to a positioned symbol.
+        """
+        if not self.can_analyze_file(relative_file_path):
+            raise ValueError(f"No configured language server supports '{relative_file_path}'.")
+
+        cleaned_name_path = name_path.strip()
+        if cleaned_name_path:
+            symbol = self.find_unique(cleaned_name_path, substring_matching=False, within_relative_path=relative_file_path)
+            if symbol.line is None or symbol.column is None:
+                raise ValueError(f"Symbol '{cleaned_name_path}' in '{relative_file_path}' does not have a valid position.")
+            return symbol.line, symbol.column
+
+        if line is not None and column is not None:
+            if line < 0 or column < 0:
+                raise ValueError(f"0-based line and column must be non-negative, got line={line}, column={column}.")
+            return line, column
+
+        raise ValueError("Must provide either 'name_path' or both 0-based 'line' and 'column'.")
+
+    def get_hover_info(
+        self,
+        relative_file_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+    ) -> str:
+        """
+        Retrieve hover markdown/signature information at a symbol ``name_path`` or 0-based ``(line, column)``.
+
+        Invariants:
+        - Returns a stripped string (``""`` when the language server reports no hover content).
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` when position arguments are missing/invalid or ``relative_file_path`` is unsupported.
+        """
+        resolved_line, resolved_col = self.resolve_symbol_position(
+            relative_file_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+        )
+        info = self._request_info(relative_file_path, resolved_line, resolved_col)
+        return info or ""
+
+    @staticmethod
+    def _uri_to_repo_relative_path(lang_server: SolidLanguageServer, uri: str) -> str | None:
+        """Convert a ``file://`` URI to a repository-relative path, or ``None`` if outside the repository."""
+        abs_path = Path(PathUtils.uri_to_path(uri))
+        repo_root = Path(lang_server.repository_root_path)
+        if abs_path.is_relative_to(repo_root):
+            return str(abs_path.relative_to(repo_root))
+        try:
+            resolved_abs = abs_path.resolve()
+            resolved_root = repo_root.resolve()
+            if resolved_abs.is_relative_to(resolved_root):
+                return str(resolved_abs.relative_to(resolved_root))
+        except OSError:
+            pass
+        return None
+
+    def _is_ignored_repo_path(self, lang_server: SolidLanguageServer, relative_path: str) -> bool:
+        return self.project.is_ignored_path(relative_path) or lang_server.is_ignored_path(relative_path)
+
+    def _is_existing_analyzable_file(self, relative_path: str) -> bool:
+        return self.can_analyze_file(relative_path) and os.path.isfile(os.path.join(self.project.project_root, relative_path))
+
+    def _read_file_lines_cached(
+        self,
+        relative_path: str,
+        cache: dict[str, list[str]],
+    ) -> list[str]:
+        if relative_path not in cache:
+            abs_file = os.path.join(self.project.project_root, relative_path)
+            if not os.path.isfile(abs_file):
+                cache[relative_path] = []
+            else:
+                try:
+                    text = FileUtils.read_file(abs_file, self.project.project_config.encoding)
+                    cache[relative_path] = TextUtils.split_lines(text)
+                except (OSError, UnicodeError):
+                    cache[relative_path] = []
+        return cache[relative_path]
+
+    @classmethod
+    def _is_import_line(cls, lines: list[str], line_no: int) -> bool:
+        if 0 <= line_no < len(lines):
+            return cls._IMPORT_LINE_RE.match(lines[line_no]) is not None
+        return False
+
+    @classmethod
+    def _extract_call_site_snippet(cls, lines: list[str], line_no: int) -> str:
+        if 0 <= line_no < len(lines):
+            snippet = lines[line_no].strip()
+            if len(snippet) > cls._MAX_CALL_SITE_SNIPPET_CHARS:
+                return snippet[: cls._MAX_CALL_SITE_SNIPPET_CHARS]
+            return snippet
+        return ""
+
+    def find_incoming_calls(
+        self,
+        relative_file_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Find incoming callers of the symbol at ``name_path`` or 0-based ``(line, column)`` via LSP
+        ``prepareCallHierarchy`` -> ``callHierarchy/incomingCalls``.
+
+        Invariants:
+        - Excludes module-level import statements and ignored project/language-server paths.
+        - Resolves enclosing caller ``name_path`` when available in project document symbols,
+          with 0-based ``symbol_line``, 1-based ``symbol_line_1based``, and sorted ``call_sites``
+          containing ``line`` (0-based), ``line_1based`` (1-based), ``column``, and inline ``snippet`` (<= 200 chars).
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` when position arguments are missing/invalid or ``relative_file_path`` is unsupported.
+        """
+        resolved_line, resolved_col = self.resolve_symbol_position(
+            relative_file_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+        )
+        lang_server = self.get_language_server(relative_file_path)
+        raw_calls = lang_server.request_incoming_calls(relative_file_path, resolved_line, resolved_col)
+        if not raw_calls:
+            return []
+
+        lines_cache: dict[str, list[str]] = {}
+        merged: OrderedDict[tuple[str | None, str, int], dict[str, Any]] = OrderedDict()
+        sites_by_key: dict[tuple[str | None, str, int], set[tuple[int, int]]] = {}
+
+        for call in raw_calls:
+            from_item = call["from"]
+            caller_rel_path = self._uri_to_repo_relative_path(lang_server, from_item["uri"])
+            if caller_rel_path is not None and self._is_ignored_repo_path(lang_server, caller_rel_path):
+                continue
+
+            caller_lines = self._read_file_lines_cached(caller_rel_path, lines_cache) if caller_rel_path is not None else []
+            from_ranges = call.get("fromRanges") or []
+            site_coords: list[tuple[int, int]] = []
+            for rng in from_ranges:
+                site_line = int(rng["start"]["line"])
+                site_col = int(rng["start"]["character"])
+                if caller_lines and self._is_import_line(caller_lines, site_line):
+                    continue
+                site_coords.append((site_line, site_col))
+
+            if from_ranges and not site_coords:
+                continue
+
+            sel_start = from_item["selectionRange"]["start"]
+            symbol_line = int(sel_start["line"])
+            symbol_col = int(sel_start["character"])
+            from_symbol = str(from_item["name"])
+            kind_enum = SymbolKind(int(from_item["kind"]))
+
+            if caller_rel_path is not None and self._is_existing_analyzable_file(caller_rel_path):
+                sym = self.find_by_location(LanguageServerSymbolLocation(caller_rel_path, symbol_line, symbol_col))
+                if sym is not None:
+                    from_symbol = sym.get_name_path()
+                    kind_enum = SymbolKind(int(sym.symbol_kind))
+                elif kind_enum in (SymbolKind.File, SymbolKind.Module, SymbolKind.Namespace, SymbolKind.Package) and site_coords:
+                    owner = self.find_diagnostic_owner_symbol(caller_rel_path, site_coords[0][0], site_coords[0][1])
+                    if owner is not None:
+                        owner_kind = SymbolKind(int(owner.symbol_kind))
+                        if owner_kind not in (SymbolKind.File, SymbolKind.Module):
+                            from_symbol = owner.get_name_path()
+                            kind_enum = owner_kind
+                            if owner.line is not None:
+                                symbol_line = owner.line
+
+            key = (caller_rel_path, from_symbol, symbol_line)
+            if key not in merged:
+                merged[key] = {
+                    "from_symbol": from_symbol,
+                    "kind": kind_enum.name,
+                    "relative_path": caller_rel_path,
+                    "symbol_line": symbol_line,
+                    "symbol_line_1based": symbol_line + 1,
+                }
+                sites_by_key[key] = set()
+            sites_by_key[key].update(site_coords)
+
+        results: list[dict[str, Any]] = []
+        for key, entry in merged.items():
+            entry_rel_path: str | None = entry["relative_path"]
+            site_lines = self._read_file_lines_cached(entry_rel_path, lines_cache) if entry_rel_path is not None else []
+            sorted_sites = sorted(sites_by_key[key])
+            entry["call_sites"] = [
+                {
+                    "line": ln,
+                    "line_1based": ln + 1,
+                    "column": col,
+                    "snippet": self._extract_call_site_snippet(site_lines, ln),
+                }
+                for ln, col in sorted_sites
+            ]
+            results.append(entry)
+        return results
+
+    def find_outgoing_calls(
+        self,
+        relative_file_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Find outgoing callees invoked by the symbol at ``name_path`` or 0-based ``(line, column)`` via LSP
+        ``prepareCallHierarchy`` -> ``callHierarchy/outgoingCalls``.
+
+        Invariants:
+        - Excludes import lines and ignored project/language-server paths.
+        - Reports 0-based ``symbol_line`` and 1-based ``symbol_line_1based`` on the callee, plus sorted
+          ``call_sites`` within ``relative_file_path`` containing ``line`` (0-based), ``line_1based`` (1-based),
+          ``column``, and inline ``snippet`` (<= 200 chars).
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` when position arguments are missing/invalid or ``relative_file_path`` is unsupported.
+        """
+        resolved_line, resolved_col = self.resolve_symbol_position(
+            relative_file_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+        )
+        lang_server = self.get_language_server(relative_file_path)
+        raw_calls = lang_server.request_outgoing_calls(relative_file_path, resolved_line, resolved_col)
+        if not raw_calls:
+            return []
+
+        lines_cache: dict[str, list[str]] = {}
+        caller_lines = self._read_file_lines_cached(relative_file_path, lines_cache)
+        merged: OrderedDict[tuple[str | None, str, int], dict[str, Any]] = OrderedDict()
+        sites_by_key: dict[tuple[str | None, str, int], set[tuple[int, int]]] = {}
+
+        for call in raw_calls:
+            to_item = call["to"]
+            callee_rel_path = self._uri_to_repo_relative_path(lang_server, to_item["uri"])
+            if callee_rel_path is not None and self._is_ignored_repo_path(lang_server, callee_rel_path):
+                continue
+
+            from_ranges = call.get("fromRanges") or []
+            site_coords: list[tuple[int, int]] = []
+            for rng in from_ranges:
+                site_line = int(rng["start"]["line"])
+                site_col = int(rng["start"]["character"])
+                if caller_lines and self._is_import_line(caller_lines, site_line):
+                    continue
+                site_coords.append((site_line, site_col))
+
+            if from_ranges and not site_coords:
+                continue
+
+            sel_start = to_item["selectionRange"]["start"]
+            symbol_line = int(sel_start["line"])
+            symbol_col = int(sel_start["character"])
+            to_symbol = str(to_item["name"])
+            kind_enum = SymbolKind(int(to_item["kind"]))
+
+            if callee_rel_path is not None and self._is_existing_analyzable_file(callee_rel_path):
+                sym = self.find_by_location(LanguageServerSymbolLocation(callee_rel_path, symbol_line, symbol_col))
+                if sym is not None:
+                    to_symbol = sym.get_name_path()
+                    kind_enum = SymbolKind(int(sym.symbol_kind))
+
+            key = (callee_rel_path, to_symbol, symbol_line)
+            if key not in merged:
+                merged[key] = {
+                    "to_symbol": to_symbol,
+                    "kind": kind_enum.name,
+                    "relative_path": callee_rel_path,
+                    "symbol_line": symbol_line,
+                    "symbol_line_1based": symbol_line + 1,
+                }
+                sites_by_key[key] = set()
+            sites_by_key[key].update(site_coords)
+
+        results: list[dict[str, Any]] = []
+        for key, entry in merged.items():
+            sorted_sites = sorted(sites_by_key[key])
+            entry["call_sites"] = [
+                {
+                    "line": ln,
+                    "line_1based": ln + 1,
+                    "column": col,
+                    "snippet": self._extract_call_site_snippet(caller_lines, ln),
+                }
+                for ln, col in sorted_sites
+            ]
+            results.append(entry)
+        return results
 
 
 class JetBrainsSymbol(Symbol):

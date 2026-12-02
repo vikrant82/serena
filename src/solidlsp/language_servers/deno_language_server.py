@@ -94,6 +94,7 @@ class DenoLanguageServer(SolidLanguageServer):
                     "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
                     "completion": {"dynamicRegistration": True, "completionItem": {"snippetSupport": True}},
                     "rename": {"dynamicRegistration": True, "prepareSupport": True},
+                    "callHierarchy": {"dynamicRegistration": False},
                     "publishDiagnostics": {"relatedInformation": True},
                 },
                 "workspace": {

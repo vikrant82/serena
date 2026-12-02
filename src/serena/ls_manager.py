@@ -273,6 +273,24 @@ class LanguageServerManager:
     def has_suitable_ls_for_file(self, relative_file_path: str) -> bool:
         return self._get_suitable_language_server(relative_file_path) is not None
 
+    def get_suitable_language_server(self, relative_file_path: str) -> SolidLanguageServer | None:
+        """
+        Return the running language server covering ``relative_file_path``, or ``None`` if no
+        configured language server supports or tracks the file (e.g. ``.md``, ``.json``, ``.txt``).
+
+        Invariants:
+        - Unlike :meth:`get_language_server`, never falls back to ``_default_language_server``
+          for unsupported file extensions.
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread; restarts terminated servers if needed.
+        Error behavior:
+        - Propagates language server restart errors only if a matching server exists and fails to restart.
+        """
+        ls = self._get_suitable_language_server(relative_file_path)
+        if ls is None:
+            return None
+        return self._ensure_functional_ls(ls)
+
     def sync_file_system_changes(self) -> int:
         """
         Polls the file system for changes to source files and notifies the language servers of any changes
@@ -286,6 +304,10 @@ class LanguageServerManager:
         log.info(f"File system polling complete; {num_changes} change events sent to language servers.")
         return num_changes
 
+    def get_last_synced_relative_paths(self) -> frozenset[str]:
+        """Return the set of project-relative paths reported by the most recent filesystem sync."""
+        return self._file_change_notifier.last_changed_relative_paths
+
 
 class LanguageServerFileChangeNotifier:
     """
@@ -296,6 +318,8 @@ class LanguageServerFileChangeNotifier:
         self._project = project
         self._language_server_manager = language_server_manager
         self._freshness_last_seen_mtimes: dict[str, float] | None = None
+        self._freshness_last_seen_stats: dict[str, tuple[int, int]] | None = None
+        self.last_changed_relative_paths: frozenset[str] = frozenset()
         self._freshness_lock = threading.Lock()
 
         if initial_poll:
@@ -323,10 +347,12 @@ class LanguageServerFileChangeNotifier:
             running yet, or on the first call, which only establishes the baseline).
         """
         current: dict[str, float] = {}
+        current_stats: dict[str, tuple[int, int]] = {}
         for source_file in self._project.gather_source_files():
             try:
                 stat = source_file.dir_entry.stat()
                 current[source_file.rel_path] = stat.st_mtime
+                current_stats[source_file.rel_path] = (stat.st_mtime_ns, stat.st_size)
             except OSError:
                 continue
 
@@ -334,20 +360,26 @@ class LanguageServerFileChangeNotifier:
         # below stay outside it so concurrent callers do not serialize on I/O.
         with self._freshness_lock:
             previous = self._freshness_last_seen_mtimes
+            previous_stats = self._freshness_last_seen_stats
             self._freshness_last_seen_mtimes = current
+            self._freshness_last_seen_stats = current_stats
 
             if previous is None:
+                self.last_changed_relative_paths = frozenset()
                 return 0
 
             # compute the set of individual events (created, changed, deleted)
             events: list[tuple[str, FileChangeType]] = []
             for rel_path, mtime in current.items():
                 prev_mtime = previous.get(rel_path)
+                prev_stat = previous_stats.get(rel_path) if previous_stats is not None else None
+                cur_stat = current_stats[rel_path]
                 if prev_mtime is None:
                     events.append((rel_path, FileChangeType.Created))
-                elif mtime > prev_mtime:
+                elif mtime > prev_mtime or (prev_stat is not None and cur_stat != prev_stat):
                     events.append((rel_path, FileChangeType.Changed))
             events.extend((rel_path, FileChangeType.Deleted) for rel_path in previous if rel_path not in current)
+            self.last_changed_relative_paths = frozenset(rel_path for rel_path, _ in events)
 
         if not events:
             return 0
@@ -358,6 +390,9 @@ class LanguageServerFileChangeNotifier:
         ]
         params: DidChangeWatchedFilesParams = {"changes": changes}
         created_paths = [rel_path for rel_path, change_type in events if change_type == FileChangeType.Created]
+        has_changed_or_deleted = any(
+            change_type in (FileChangeType.Changed, FileChangeType.Deleted) for _, change_type in events
+        )
 
         for ls in self._language_server_manager.iter_language_servers():
             # send the didChangeWatchedFiles notification to the language server
@@ -365,6 +400,12 @@ class LanguageServerFileChangeNotifier:
                 ls.server.notify.did_change_watched_files(params)
             except Exception as e:
                 log.error("Failed to notify language server of watched file changes", exc_info=e)
+
+            if has_changed_or_deleted:
+                try:
+                    ls.resync_open_files()
+                except Exception as e:
+                    log.error("Failed to resync open buffers in language server after file changes", exc_info=e)
 
             # A didChangeWatchedFiles(Created) notification alone is not enough for every backend
             # (observed with pyright) to fold a brand-new file into its cross-file reference graph;

@@ -9,7 +9,7 @@ import pathlib
 import shutil
 import threading
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy
@@ -94,7 +94,16 @@ class ReferenceInSymbol:
 
 class LSPFileBuffer:
     """
-    This class is used to store the contents of an open LSP file in memory.
+    Stores the contents and synchronization metadata of an open LSP document in memory.
+
+    Invariants:
+    - ``version`` strictly increases whenever ``textDocument/didChange`` is sent.
+    - ``_synced_content_hash`` reflects the last document text sent to the language server.
+    Threading:
+    - Mutated on the language server's serialized task thread alongside ``SolidLanguageServer.open_file_buffers``.
+    Error behavior:
+    - Reading ``contents`` propagates ``OSError`` if the backing file cannot be stat'd or read;
+      ``close`` never touches the filesystem so deleted buffers can always send ``didClose``.
     """
 
     def __init__(
@@ -112,7 +121,11 @@ class LSPFileBuffer:
         self.language_server = language_server
         self.uri = uri
         self._read_file_modified_date: float | None = None
+        self._read_file_stat: tuple[int, int] | None = None
         self._read_file_modified_date_passed_to_ls: float | None = None
+        self._synced_content_hash: str | None = None
+        self._uri_generation_before_last_sync: int = -1
+        self._last_ls_sync_monotonic: float = 0.0
         self._contents: str | None = None
         self.version = version
         self.language_id = language_id
@@ -123,15 +136,20 @@ class LSPFileBuffer:
         if open_in_ls:
             self._open_in_ls()
 
-    def _open_in_ls(self) -> None:
+    def _open_in_ls(self) -> bool:
         """
-        Open the file in the language server if it is not already open.
-        If it is already open, make sure the language server has the latest contents of the file.
+        Open the file in the language server if it is not already open, or synchronize updated
+        disk contents via ``textDocument/didChange``.
+
+        :return: ``True`` if ``didOpen`` or ``didChange`` was sent to the language server, ``False`` otherwise.
         """
         if not self._is_open_in_ls:
-            self._is_open_in_ls = True
             current_contents = self.contents
+            self._is_open_in_ls = True
             self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
+            self._synced_content_hash = hashlib.md5(current_contents.encode(self.encoding)).hexdigest()
+            self._uri_generation_before_last_sync = self.language_server._get_published_diagnostics_generation(self.uri)
+            self._last_ls_sync_monotonic = perf_counter()
             self.language_server.server.notify.did_open_text_document(
                 {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                     LSPConstants.TEXT_DOCUMENT: {
@@ -142,32 +160,46 @@ class LSPFileBuffer:
                     }
                 }
             )
+            return True
         else:
-            # file already open: check if contents have changed and notify if so
+            # File already open: compare disk content hash against the last content hash sent to LS.
+            # If only mtime/stat changed (e.g. LanguageServerCodeEditor sent didChange and then flushed
+            # identical content to disk), update stored mtime metadata without sending a redundant
+            # didChange or overwriting _uri_generation_before_last_sync.
             current_contents = self.contents
-            if self._read_file_modified_date != self._read_file_modified_date_passed_to_ls:
+            current_hash = hashlib.md5(current_contents.encode(self.encoding)).hexdigest()
+            if current_hash == self._synced_content_hash:
                 self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
-                # A VersionedTextDocumentIdentifier's version must increase after each change,
-                # like the range-based didChange notifications sent for edits do. Reusing the
-                # previous number makes diagnostics/resolve data for the old and the new text
-                # indistinguishable to servers that key on it (rust-analyzer, pyright).
-                self.version += 1
-                self.language_server.server.notify.did_change_text_document(
-                    {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
-                        LSPConstants.TEXT_DOCUMENT: {
-                            LSPConstants.URI: self.uri,
-                            LSPConstants.VERSION: self.version,
-                        },
-                        LSPConstants.CONTENT_CHANGES: [
-                            {
-                                LSPConstants.TEXT: current_contents,
-                            }
-                        ],
-                    }
-                )
+                return False
+
+            self._read_file_modified_date_passed_to_ls = self._read_file_modified_date
+            self._synced_content_hash = current_hash
+            self._uri_generation_before_last_sync = self.language_server._get_published_diagnostics_generation(self.uri)
+            self._last_ls_sync_monotonic = perf_counter()
+            # A VersionedTextDocumentIdentifier's version must increase after each change,
+            # like the range-based didChange notifications sent for edits do. Reusing the
+            # previous number makes diagnostics/resolve data for the old and the new text
+            # indistinguishable to servers that key on it (rust-analyzer, pyright).
+            self.version += 1
+            self.language_server.server.notify.did_change_text_document(
+                {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
+                    LSPConstants.TEXT_DOCUMENT: {
+                        LSPConstants.URI: self.uri,
+                        LSPConstants.VERSION: self.version,
+                    },
+                    LSPConstants.CONTENT_CHANGES: [
+                        {
+                            LSPConstants.TEXT: current_contents,
+                        }
+                    ],
+                }
+            )
+            return True
 
     def close(self) -> None:
         if self._is_open_in_ls:
+            self._is_open_in_ls = False
+            self.language_server._clear_published_diagnostics_version_for_uri(self.uri)
             self.language_server.server.notify.did_close_text_document(
                 {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                     LSPConstants.TEXT_DOCUMENT: {
@@ -176,33 +208,57 @@ class LSPFileBuffer:
                 }
             )
 
-    def ensure_open_in_ls(self) -> None:
+    def ensure_open_in_ls(self) -> bool:
         """
         Ensure that the file is opened in the language server (or, if it is already open,
         that the language server is made aware of the file's updated contents in case it
         has changed on disk).
-        """
-        self._open_in_ls()
 
-    def _invalidate_cached_data(self, mtime: float | None = None) -> float | None:
+        :return: ``True`` if ``didOpen`` or ``didChange`` was sent, ``False`` otherwise.
         """
-        Invalidates cached data (file contents, hash) if the file was modified since it was read
+        return self._open_in_ls()
 
-        :param: the current modification time if it was already read
+    def _invalidate_cached_data(
+        self,
+        mtime: float | None = None,
+        file_stat: tuple[int, int] | None = None,
+        check_disk_content: bool = False,
+    ) -> None:
         """
-        if self._read_file_modified_date is not None:
-            if mtime is None:
-                mtime = self.abs_path.stat().st_mtime
-            if mtime > self._read_file_modified_date:
+        Invalidates cached data (file contents, hash) if the file was modified since it was read.
+
+        :param mtime: the current modification time if already stat'd
+        :param file_stat: ``(st_mtime_ns, st_size)`` tuple if already stat'd
+        :param check_disk_content: when True, also compare disk contents if timestamps match
+        """
+        if self._read_file_modified_date is not None and self._contents is not None:
+            if mtime is None or file_stat is None:
+                st = self.abs_path.stat()
+                mtime = st.st_mtime
+                file_stat = (st.st_mtime_ns, st.st_size)
+            if (
+                (self._read_file_stat is not None and file_stat != self._read_file_stat)
+                or mtime != self._read_file_modified_date
+            ):
                 self._contents = None
                 self._content_hash = None
+            elif check_disk_content:
+                disk_contents = FileUtils.read_file(str(self.abs_path), self.encoding)
+                self._read_file_modified_date = mtime
+                self._read_file_stat = file_stat
+                if disk_contents != self._contents:
+                    self._contents = disk_contents
+                    self._content_hash = None
 
     @property
     def contents(self) -> str:
-        file_modified_date = self.abs_path.stat().st_mtime
-        self._invalidate_cached_data(file_modified_date)
+        st = self.abs_path.stat()
+        file_modified_date = st.st_mtime
+        file_stat = (st.st_mtime_ns, st.st_size)
+        self._invalidate_cached_data(file_modified_date, file_stat=file_stat)
         if self._contents is None:
             self._read_file_modified_date = file_modified_date
+            self._read_file_stat = file_stat
             self._contents = FileUtils.read_file(str(self.abs_path), self.encoding)
             self._content_hash = None
         return self._contents
@@ -548,6 +604,8 @@ class SolidLanguageServer(ABC):
         default language identifier to be passed to the language server in `textDocument/didOpen` notifications.
         """
         self.open_file_buffers: dict[str, LSPFileBuffer] = {}
+        self._pinned_uris: OrderedDict[str, str] = OrderedDict()
+        self._pinned_lock = threading.RLock()
         self.ls_id = ls_id
         """
         identifies the language server (not to be confused with the language_id passed to the language server)
@@ -559,6 +617,7 @@ class SolidLanguageServer(ABC):
         self.ls_id.get_source_fn_matcher().reset()
         self._published_diagnostics: dict[str, list[ls_types.Diagnostic]] = {}
         self._published_diagnostics_generation_by_uri: dict[str, int] = {}
+        self._published_diagnostics_version_by_uri: dict[str, int | None] = {}
         self._published_diagnostics_generation = 0
         self._published_diagnostics_condition = threading.Condition()
 
@@ -726,11 +785,14 @@ class SolidLanguageServer(ABC):
         # canonicalize the key so lookups using URIs produced by pathlib.Path.as_uri() match
         # what servers publish (e.g. file:///c%3A/... or file:///c:/... vs. file:///C:/...)
         key = self._canonicalize_published_diagnostics_uri(uri)
+        raw_version = params.get("version")
+        published_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
 
         with self._published_diagnostics_condition:
             self._published_diagnostics_generation += 1
             self._published_diagnostics[key] = normalized_diagnostics
             self._published_diagnostics_generation_by_uri[key] = self._published_diagnostics_generation
+            self._published_diagnostics_version_by_uri[key] = published_version
             self._published_diagnostics_condition.notify_all()
 
     @staticmethod
@@ -767,18 +829,44 @@ class SolidLanguageServer(ABC):
         with self._published_diagnostics_condition:
             return self._published_diagnostics_generation_by_uri.get(key, -1)
 
+    def _get_published_diagnostics_version(self, uri: str) -> int | None:
+        key = self._canonicalize_published_diagnostics_uri(uri)
+        with self._published_diagnostics_condition:
+            return self._published_diagnostics_version_by_uri.get(key)
+
+    def _clear_published_diagnostics_version_for_uri(self, uri: str) -> None:
+        key = self._canonicalize_published_diagnostics_uri(self._get_published_diagnostics_uri(uri))
+        with self._published_diagnostics_condition:
+            self._published_diagnostics_version_by_uri.pop(key, None)
+
+    def _has_fresh_published_diagnostics(
+        self,
+        uri: str,
+        after_generation: int,
+        min_version: int | None = None,
+    ) -> bool:
+        key = self._canonicalize_published_diagnostics_uri(uri)
+        with self._published_diagnostics_condition:
+            current_generation = self._published_diagnostics_generation_by_uri.get(key, -1)
+            current_version = self._published_diagnostics_version_by_uri.get(key)
+            version_ok = min_version is None or current_version is None or current_version >= min_version
+            return current_generation > after_generation and version_ok
+
     def _wait_for_published_diagnostics(
         self,
         uri: str,
         after_generation: int,
         timeout: float,
+        min_version: int | None = None,
     ) -> list[ls_types.Diagnostic] | None:
         key = self._canonicalize_published_diagnostics_uri(uri)
         deadline = perf_counter() + timeout
         with self._published_diagnostics_condition:
             while True:
                 current_generation = self._published_diagnostics_generation_by_uri.get(key, -1)
-                if current_generation > after_generation:
+                current_version = self._published_diagnostics_version_by_uri.get(key)
+                version_ok = min_version is None or current_version is None or current_version >= min_version
+                if current_generation > after_generation and version_ok:
                     return list(self._published_diagnostics.get(key, []))
 
                 remaining_timeout = deadline - perf_counter()
@@ -955,6 +1043,7 @@ class SolidLanguageServer(ABC):
         after_generation: int,
         timeout: float,
         allow_cached: bool = True,
+        min_version: int | None = None,
     ) -> list[ls_types.Diagnostic] | None:
         """
         Waits for a published diagnostics payload that is relevant for the current request.
@@ -971,6 +1060,7 @@ class SolidLanguageServer(ABC):
                 uri=uri,
                 after_generation=current_after_generation,
                 timeout=remaining_timeout,
+                min_version=min_version,
             )
             if diagnostics is None:
                 break
@@ -979,9 +1069,11 @@ class SolidLanguageServer(ABC):
             current_after_generation = self._get_published_diagnostics_generation(uri)
 
         if allow_cached:
-            diagnostics = self._get_cached_published_diagnostics(uri)
-            if diagnostics is not None and self._accept_published_diagnostics(diagnostics):
-                return diagnostics
+            pub_ver = self._get_published_diagnostics_version(uri)
+            if min_version is None or pub_ver is None or pub_ver >= min_version:
+                diagnostics = self._get_cached_published_diagnostics(uri)
+                if diagnostics is not None and self._accept_published_diagnostics(diagnostics):
+                    return diagnostics
 
         return None
 
@@ -1063,6 +1155,329 @@ class SolidLanguageServer(ABC):
             return []
 
         return self._filter_diagnostics(ret, start_line, end_line, min_severity)
+
+    def _pull_document_diagnostics_once(
+        self,
+        uri: str,
+        relative_file_path: str,
+    ) -> tuple[list[ls_types.Diagnostic] | None, bool]:
+        """
+        Send a single ``textDocument/diagnostic`` pull request if supported by the server.
+
+        :return: ``(diagnostics, pull_failed)`` where ``diagnostics`` is ``None`` when pull diagnostics
+            are unsupported or failed without terminating the server.
+        """
+        if not self._supports_pull_diagnostics():
+            return None, False
+        try:
+            response = self.server.send.text_document_diagnostic(
+                {  # ty: ignore[invalid-argument-type]
+                    LSPConstants.TEXT_DOCUMENT: {
+                        LSPConstants.URI: uri,
+                    }
+                }
+            )
+        except SolidLSPException as ex:
+            if ex.is_language_server_terminated():
+                raise
+            log.debug("Falling back to published diagnostics for %s due to pull-diagnostics error: %s", relative_file_path, ex)
+            return None, True
+
+        if not isinstance(response, dict) or "items" not in response:
+            return None, False
+
+        pulled: list[ls_types.Diagnostic] = []
+        for item in response["items"]:  # type: ignore[index]
+            new_item: ls_types.Diagnostic = {
+                "uri": uri,
+                "severity": item.get("severity", ls_types.DiagnosticSeverity.Error),
+                "message": item["message"],
+                "range": item["range"],
+                "code": item.get("code"),  # type: ignore[typeddict-item]
+            }
+            if "source" in item:
+                new_item["source"] = item["source"]
+            pulled.append(ls_types.Diagnostic(**new_item))
+        return pulled, False
+
+    def _wait_for_any_published_diagnostics(self, after_total_generation: int, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for the global published-diagnostics generation to advance."""
+        deadline = perf_counter() + timeout
+        with self._published_diagnostics_condition:
+            while self._published_diagnostics_generation <= after_total_generation:
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    return False
+                self._published_diagnostics_condition.wait(timeout=remaining)
+            return True
+
+    def request_working_set_file_diagnostics(
+        self,
+        relative_file_path: str,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+        keep_open: bool = True,
+        max_pinned: int = 24,
+        did_fs_mutate: bool = False,
+        total_gen_before_sync: int | None = None,
+        max_wait_seconds: float = 2.5,
+        uri_gen_before_sync: int | None = None,
+        had_open_buffer_before_sync: bool | None = None,
+        buf_version_before_sync: int | None = None,
+        did_other_fs_mutate: bool | None = None,
+    ) -> tuple[list[ls_types.Diagnostic], bool]:
+        """
+        Retrieve filtered diagnostics for ``relative_file_path`` with optional working-set pinning
+        and a strict upper bound on push-diagnostics waiting.
+
+        Invariants:
+        - Total blocking wait for ``publishDiagnostics`` never exceeds ``min(max_wait_seconds, 3.0)`` seconds.
+        - When ``keep_open`` is ``True``, ``relative_file_path`` remains pinned open in ``open_file_buffers``
+          after this call returns (subject to ``max_pinned`` LRU capacity).
+        Threading:
+        - Intended to execute on the serialized ``SerenaAgent`` ``TaskExecutor`` thread; condition waits
+          synchronize safely with the LSP notification reader thread.
+        Error behavior:
+        - Raises ``SolidLSPException`` if the language server is not started or terminates mid-request,
+          ``ValueError`` on invalid line/severity arguments, and ``OSError`` if the file cannot be read.
+
+        :return: ``(filtered_diagnostics, did_mutate_or_sync)``
+        """
+        uri = self._validate_text_document_diagnostics_request(relative_file_path, start_line, end_line, min_severity)
+        bounded_budget = min(max(0.0, max_wait_seconds), 3.0)
+        deadline = perf_counter() + bounded_budget
+        published_uri = self._get_published_diagnostics_uri(uri)
+        gen_before = self._get_published_diagnostics_generation(published_uri)
+        effective_uri_gen_before = uri_gen_before_sync if uri_gen_before_sync is not None else gen_before
+        with self._published_diagnostics_condition:
+            effective_total_gen_before = (
+                total_gen_before_sync if total_gen_before_sync is not None else self._published_diagnostics_generation
+            )
+
+        if had_open_buffer_before_sync is None:
+            existing_fb = self.open_file_buffers.get(uri)
+            had_open_buffer_before_sync = existing_fb is not None and existing_fb._is_open_in_ls
+            if buf_version_before_sync is None and had_open_buffer_before_sync and existing_fb is not None:
+                buf_version_before_sync = existing_fb.version
+
+        effective_other_fs_mutate = did_fs_mutate if did_other_fs_mutate is None else did_other_fs_mutate
+
+        did_pin_sync = False
+        if keep_open:
+            did_pin_sync = self.pin_open_file(relative_file_path, max_pinned=max_pinned)
+
+        did_mutate = did_fs_mutate or did_pin_sync
+        ret: list[ls_types.Diagnostic] | None = None
+
+        with self.open_file(relative_file_path) as fb:
+            min_buf_version = fb.version if fb._is_open_in_ls else None
+            did_sync_target = (
+                did_pin_sync
+                or (not had_open_buffer_before_sync)
+                or (buf_version_before_sync is not None and fb.version != buf_version_before_sync)
+            )
+            recently_synced = (perf_counter() - fb._last_ls_sync_monotonic) < 1.0
+            if recently_synced:
+                did_mutate = True
+
+            if did_sync_target:
+                did_mutate = True
+                needs_fresh_for_target = True
+                baseline_gen = max(effective_uri_gen_before, fb._uri_generation_before_last_sync)
+                wait_slice = min(1.5, max(0.0, deadline - perf_counter()))
+                if wait_slice > 0 and not self._has_fresh_published_diagnostics(
+                    published_uri, baseline_gen, min_version=min_buf_version
+                ):
+                    self._wait_for_published_diagnostics(
+                        uri=published_uri,
+                        after_generation=baseline_gen,
+                        timeout=wait_slice,
+                        min_version=min_buf_version,
+                    )
+            elif not self._has_fresh_published_diagnostics(
+                published_uri, fb._uri_generation_before_last_sync, min_version=min_buf_version
+            ):
+                did_mutate = True
+                needs_fresh_for_target = True
+                baseline_gen = fb._uri_generation_before_last_sync
+                wait_slice = min(1.5, max(0.0, deadline - perf_counter()))
+                if wait_slice > 0:
+                    self._wait_for_published_diagnostics(
+                        uri=published_uri,
+                        after_generation=baseline_gen,
+                        timeout=wait_slice,
+                        min_version=min_buf_version,
+                    )
+            elif effective_other_fs_mutate:
+                needs_fresh_for_target = False
+                baseline_gen = effective_uri_gen_before
+                wait_slice = min(0.45, max(0.0, deadline - perf_counter()))
+                if wait_slice > 0:
+                    self._wait_for_any_published_diagnostics(effective_total_gen_before, timeout=wait_slice)
+            else:
+                needs_fresh_for_target = False
+                baseline_gen = fb._uri_generation_before_last_sync
+
+            pulled, pull_failed = self._pull_document_diagnostics_once(uri, relative_file_path)
+            if pulled is not None:
+                if pulled:
+                    ret = pulled
+                elif self._has_fresh_published_diagnostics(
+                    published_uri, baseline_gen, min_version=min_buf_version
+                ):
+                    cached = self._get_cached_published_diagnostics(published_uri)
+                    ret = cached if cached else []
+                else:
+                    remaining = min(
+                        self._get_published_diagnostics_wait_timeout(pull_failed),
+                        max(0.0, deadline - perf_counter()),
+                    )
+                    if remaining > 0:
+                        published = self._wait_for_relevant_published_diagnostics(
+                            uri=published_uri,
+                            after_generation=baseline_gen,
+                            timeout=remaining,
+                            allow_cached=not needs_fresh_for_target,
+                            min_version=min_buf_version,
+                        )
+                        if published is not None:
+                            ret = published
+                    if ret is None and not needs_fresh_for_target:
+                        ret = self._get_cached_published_diagnostics(published_uri)
+                    if ret is None:
+                        ret = []
+            else:
+                if self._has_fresh_published_diagnostics(
+                    published_uri, baseline_gen, min_version=min_buf_version
+                ):
+                    cached = self._get_cached_published_diagnostics(published_uri)
+                    if cached:
+                        ret = cached
+                    else:
+                        # Some push-only servers emit an empty diagnostics list immediately on didOpen
+                        # before publishing real errors slightly later.
+                        settle = min(0.25, max(0.0, deadline - perf_counter()))
+                        if settle > 0 and did_mutate:
+                            published = self._wait_for_relevant_published_diagnostics(
+                                uri=published_uri,
+                                after_generation=self._get_published_diagnostics_generation(published_uri),
+                                timeout=settle,
+                                allow_cached=False,
+                                min_version=min_buf_version,
+                            )
+                            if published is not None:
+                                ret = published
+                        if ret is None:
+                            ret = self._get_cached_published_diagnostics(published_uri) or []
+                else:
+                    remaining = min(
+                        self._get_published_diagnostics_wait_timeout(pull_failed),
+                        max(0.0, deadline - perf_counter()),
+                    )
+                    if remaining > 0:
+                        published = self._wait_for_relevant_published_diagnostics(
+                            uri=published_uri,
+                            after_generation=baseline_gen,
+                            timeout=remaining,
+                            allow_cached=not needs_fresh_for_target,
+                            min_version=min_buf_version,
+                        )
+                        if published is not None:
+                            ret = published
+                    if ret is None and not needs_fresh_for_target:
+                        ret = self._get_cached_published_diagnostics(published_uri)
+
+        if ret is None:
+            return [], did_mutate
+
+        return self._filter_diagnostics(ret, start_line, end_line, min_severity), did_mutate
+
+    def get_pinned_files_error_diagnostics(
+        self,
+        exclude_relative_path: str | None = None,
+        max_files: int = 5,
+        refresh_if_needed: bool = False,
+        max_wait_seconds: float = 0.5,
+    ) -> list[tuple[str, list[ls_types.Diagnostic]]]:
+        """
+        Inspect other currently-pinned working-set buffers and return up to ``max_files`` files
+        that currently have Error-level (``severity == 1``) diagnostics.
+
+        Invariants:
+        - Iterates pinned buffers from MRU to LRU, excluding ``exclude_relative_path``.
+        - Only returns diagnostics with ``severity == 1`` (LSP Error).
+        - Bounded by ``max_wait_seconds`` so working-set inspection never stalls ``TaskExecutor``.
+        Threading:
+        - Snapshots ``_pinned_uris`` under ``_pinned_lock`` and reads ``_published_diagnostics``
+          under ``_published_diagnostics_condition``.
+        Error behavior:
+        - Skips buffers whose backing files no longer exist; propagates ``SolidLSPException`` only
+          if the language server process terminated.
+        """
+        if not self.server_started or max_files <= 0:
+            return []
+
+        deadline = perf_counter() + min(max(0.0, max_wait_seconds), 1.0)
+        exclude_uri: str | None = None
+        if exclude_relative_path is not None:
+            _, exclude_uri = self._resolve_buffer_path_and_uri(exclude_relative_path)
+
+        with self._pinned_lock:
+            pinned_snapshot = list(reversed(list(self._pinned_uris.items())))
+
+        if not pinned_snapshot:
+            return []
+
+        settled_push = False
+        if refresh_if_needed and not self._supports_pull_diagnostics():
+            settle = min(0.15, max(0.0, deadline - perf_counter()))
+            if settle > 0:
+                with self._published_diagnostics_condition:
+                    gen_now = self._published_diagnostics_generation
+                self._wait_for_any_published_diagnostics(gen_now, timeout=settle)
+                settled_push = True
+
+        results: list[tuple[str, list[ls_types.Diagnostic]]] = []
+        for other_uri, other_rel_path in pinned_snapshot:
+            if exclude_uri is not None and other_uri == exclude_uri:
+                continue
+            fb = self.open_file_buffers.get(other_uri)
+            if fb is None or not fb._is_open_in_ls or not fb.abs_path.exists():
+                continue
+
+            published_other_uri = self._get_published_diagnostics_uri(other_uri)
+            diags = self._get_cached_published_diagnostics(published_other_uri)
+            pull_unavailable = not self._supports_pull_diagnostics()
+            if (refresh_if_needed or diags is None) and not pull_unavailable and perf_counter() < deadline:
+                pulled, pull_failed = self._pull_document_diagnostics_once(other_uri, other_rel_path)
+                if pulled is not None:
+                    diags = pulled
+                elif pull_failed:
+                    pull_unavailable = True
+
+            has_error = bool(diags) and any(
+                int(d.get("severity", ls_types.DiagnosticSeverity.Error)) == 1 for d in (diags or [])
+            )
+            if refresh_if_needed and pull_unavailable and not has_error and not settled_push:
+                settle = min(0.15, max(0.0, deadline - perf_counter()))
+                if settle > 0:
+                    with self._published_diagnostics_condition:
+                        gen_now = self._published_diagnostics_generation
+                    self._wait_for_any_published_diagnostics(gen_now, timeout=settle)
+                    diags = self._get_cached_published_diagnostics(published_other_uri)
+                settled_push = True
+
+            if not diags:
+                continue
+
+            error_diags = [d for d in diags if int(d.get("severity", ls_types.DiagnosticSeverity.Error)) == 1]
+            if error_diags:
+                results.append((other_rel_path, error_diags))
+                if len(results) >= max_files:
+                    break
+
+        return results
 
     def _get_wait_time_for_cross_file_referencing(self) -> float:
         """Meant to be overridden by subclasses for LS that don't have a reliable "finished initializing" signal.
@@ -1403,6 +1818,184 @@ class SolidLanguageServer(ABC):
         """
         return self.language_id
 
+    def _resolve_buffer_path_and_uri(self, relative_file_path: str) -> tuple[Path, str]:
+        """Resolve a repository-relative path into ``(abs_path, uri)`` matching ``open_file``."""
+        absolute_file_path = Path(self.repository_root_path, relative_file_path)
+        if self._path_contains_dots(relative_file_path):
+            absolute_file_path = absolute_file_path.resolve()
+        return absolute_file_path, absolute_file_path.as_uri()
+
+    def _clear_published_diagnostics_for_uri(self, uri: str) -> None:
+        """Remove cached ``publishDiagnostics`` state for a closed or deleted URI."""
+        key = self._canonicalize_published_diagnostics_uri(self._get_published_diagnostics_uri(uri))
+        with self._published_diagnostics_condition:
+            self._published_diagnostics.pop(key, None)
+            self._published_diagnostics_generation_by_uri.pop(key, None)
+            self._published_diagnostics_version_by_uri.pop(key, None)
+
+    def pin_open_file(self, relative_file_path: str, max_pinned: int = 24) -> bool:
+        """
+        Pin a file open in a bounded MRU working-set buffer cache.
+
+        Invariants:
+        - Holds ``+1`` ``ref_count`` on ``open_file_buffers[uri]`` while pinned so exiting
+          ``with self.open_file(...)`` does not send ``textDocument/didClose``.
+        - Re-touching an already-pinned URI moves it to the MRU position and synchronizes any
+          disk changes via ``didOpen`` or ``didChange`` (incrementing ``version``).
+        - When ``len(_pinned_uris) > max_pinned``, evicts LRU URIs, decrementing ``ref_count``
+          and sending ``didClose`` when ``ref_count == 0``.
+        Threading:
+        - Guarded by reentrant ``_pinned_lock``; intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``SolidLSPException`` if the language server is not started, ``ValueError`` if
+          ``max_pinned < 0``, and ``OSError`` if ``relative_file_path`` cannot be read from disk.
+
+        :return: ``True`` if ``didOpen`` or ``didChange`` was sent to the language server, ``False`` otherwise.
+        """
+        if not self.server_started:
+            log.error("pin_open_file called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+        if max_pinned < 0:
+            raise ValueError(f"max_pinned must be >= 0, got {max_pinned}")
+        if max_pinned == 0:
+            self.unpin_open_file(relative_file_path)
+            return False
+
+        absolute_file_path, uri = self._resolve_buffer_path_and_uri(relative_file_path)
+
+        with self._pinned_lock:
+            if uri in self._pinned_uris:
+                self._pinned_uris.move_to_end(uri)
+                self._pinned_uris[uri] = relative_file_path
+                fb = self.open_file_buffers[uri]
+                fb._invalidate_cached_data(check_disk_content=True)
+                did_sync = fb.ensure_open_in_ls()
+            else:
+                if uri in self.open_file_buffers:
+                    fb = self.open_file_buffers[uri]
+                    fb.ref_count += 1
+                    fb._invalidate_cached_data(check_disk_content=True)
+                    did_sync = fb.ensure_open_in_ls()
+                else:
+                    language_id = self._get_language_id_for_file(relative_file_path)
+                    fb = LSPFileBuffer(
+                        abs_path=absolute_file_path,
+                        uri=uri,
+                        encoding=self._encoding,
+                        version=0,
+                        language_id=language_id,
+                        ref_count=1,
+                        language_server=self,
+                        open_in_ls=True,
+                    )
+                    self.open_file_buffers[uri] = fb
+                    did_sync = True
+                self._pinned_uris[uri] = relative_file_path
+
+            while len(self._pinned_uris) > max_pinned:
+                lru_uri, _ = self._pinned_uris.popitem(last=False)
+                lru_fb = self.open_file_buffers.get(lru_uri)
+                if lru_fb is not None:
+                    lru_fb.ref_count -= 1
+                    if lru_fb.ref_count <= 0:
+                        lru_fb.close()
+                        self.open_file_buffers.pop(lru_uri, None)
+
+        return did_sync
+
+    def unpin_open_file(self, relative_file_path: str, clear_diagnostics: bool = False) -> bool:
+        """
+        Unpin a file from the working-set buffer cache, sending ``didClose`` if no active
+        ``open_file`` context still references it.
+
+        Invariants:
+        - Decrements ``ref_count`` by ``1`` iff ``uri`` was pinned; removes ``open_file_buffers[uri]``
+          and sends ``textDocument/didClose`` when ``ref_count`` reaches ``0``.
+        - Safe to call when the file has already been deleted from disk.
+        Threading:
+        - Guarded by reentrant ``_pinned_lock``; intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``SolidLSPException`` if the language server is not started; returns ``False``
+          if ``relative_file_path`` was not pinned.
+
+        :param relative_file_path: repository-relative file path to unpin.
+        :param clear_diagnostics: when ``True``, also drop cached ``publishDiagnostics`` for the URI.
+        :return: ``True`` if the file was previously pinned, ``False`` otherwise.
+        """
+        if not self.server_started:
+            log.error("unpin_open_file called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        _, uri = self._resolve_buffer_path_and_uri(relative_file_path)
+
+        with self._pinned_lock:
+            was_pinned = self._pinned_uris.pop(uri, None) is not None
+            if was_pinned:
+                fb = self.open_file_buffers.get(uri)
+                if fb is not None:
+                    fb.ref_count -= 1
+                    if fb.ref_count <= 0:
+                        fb.close()
+                        self.open_file_buffers.pop(uri, None)
+            elif clear_diagnostics:
+                fb = self.open_file_buffers.get(uri)
+                if fb is not None and not fb.abs_path.exists() and fb.ref_count <= 1:
+                    fb.close()
+                    self.open_file_buffers.pop(uri, None)
+
+        if clear_diagnostics:
+            self._clear_published_diagnostics_for_uri(uri)
+
+        return was_pinned
+
+    def get_pinned_files(self) -> list[str]:
+        """Return currently pinned relative file paths ordered from MRU to LRU."""
+        with self._pinned_lock:
+            return list(reversed(list(self._pinned_uris.values())))
+
+    def resync_open_files(self) -> int:
+        """
+        Synchronize all open buffers in ``open_file_buffers`` with current disk state.
+
+        Files modified on disk trigger ``textDocument/didChange`` with an incremented ``version``;
+        files deleted from disk are unpinned, closed via ``textDocument/didClose`` when unreferenced,
+        and purged from cached diagnostics.
+
+        Invariants:
+        - Preserves ``ref_count`` discipline across pinned and scoped buffers.
+        Threading:
+        - Guarded by ``_pinned_lock`` on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Logs and skips transient ``OSError`` on non-deleted files without aborting remaining buffers.
+
+        :return: number of open buffers synchronized or closed due to disk changes.
+        """
+        if not self.server_started:
+            return 0
+
+        synced = 0
+        with self._pinned_lock:
+            items = list(self.open_file_buffers.items())
+            for uri, fb in items:
+                if not fb.abs_path.exists():
+                    if self._pinned_uris.pop(uri, None) is not None:
+                        fb.ref_count -= 1
+                    if fb.ref_count <= 0:
+                        fb.close()
+                        self.open_file_buffers.pop(uri, None)
+                    self._clear_published_diagnostics_for_uri(uri)
+                    synced += 1
+                    continue
+
+                if fb._is_open_in_ls:
+                    try:
+                        fb._invalidate_cached_data(check_disk_content=True)
+                        if fb.ensure_open_in_ls():
+                            synced += 1
+                    except OSError as exc:
+                        log.debug("Failed to resync open buffer %s: %s", uri, exc)
+        return synced
+
     @contextmanager
     def open_file(self, relative_file_path: str, open_in_ls: bool = True) -> Iterator[LSPFileBuffer]:
         """
@@ -1422,41 +2015,42 @@ class SolidLanguageServer(ABC):
             log.error("open_file called before Language Server started")
             raise SolidLSPException("Language Server not started")
 
-        absolute_file_path = Path(self.repository_root_path, relative_file_path)
-        if self._path_contains_dots(relative_file_path):
-            absolute_file_path = absolute_file_path.resolve()
-        uri = absolute_file_path.as_uri()
+        absolute_file_path, uri = self._resolve_buffer_path_and_uri(relative_file_path)
 
-        if uri in self.open_file_buffers:
-            fb = self.open_file_buffers[uri]
-            assert fb.uri == uri
-            assert fb.ref_count >= 1
+        with self._pinned_lock:
+            if uri in self._pinned_uris:
+                self._pinned_uris.move_to_end(uri)
+            if uri in self.open_file_buffers:
+                fb = self.open_file_buffers[uri]
+                assert fb.uri == uri
+                assert fb.ref_count >= 1
 
-            fb.ref_count += 1
-            if open_in_ls:
-                fb.ensure_open_in_ls()
-        else:
-            version = 0
-            language_id = self._get_language_id_for_file(relative_file_path)
-            fb = LSPFileBuffer(
-                abs_path=absolute_file_path,
-                uri=uri,
-                encoding=self._encoding,
-                version=version,
-                language_id=language_id,
-                ref_count=1,
-                language_server=self,
-                open_in_ls=open_in_ls,
-            )
-            self.open_file_buffers[uri] = fb
+                fb.ref_count += 1
+                if open_in_ls:
+                    fb.ensure_open_in_ls()
+            else:
+                version = 0
+                language_id = self._get_language_id_for_file(relative_file_path)
+                fb = LSPFileBuffer(
+                    abs_path=absolute_file_path,
+                    uri=uri,
+                    encoding=self._encoding,
+                    version=version,
+                    language_id=language_id,
+                    ref_count=1,
+                    language_server=self,
+                    open_in_ls=open_in_ls,
+                )
+                self.open_file_buffers[uri] = fb
 
         try:
             yield fb
         finally:
-            fb.ref_count -= 1
-            if fb.ref_count == 0:
-                fb.close()
-                del self.open_file_buffers[uri]
+            with self._pinned_lock:
+                fb.ref_count -= 1
+                if fb.ref_count <= 0:
+                    fb.close()
+                    self.open_file_buffers.pop(uri, None)
 
     @contextmanager
     def _open_file_context(
@@ -1505,6 +2099,9 @@ class SolidLanguageServer(ABC):
 
         new_contents, new_l, new_c = TextUtils.insert_text_at_position(file_buffer.contents, line, column, text_to_be_inserted)
         file_buffer.contents = new_contents
+        file_buffer._synced_content_hash = hashlib.md5(new_contents.encode(file_buffer.encoding)).hexdigest()
+        file_buffer._uri_generation_before_last_sync = self._get_published_diagnostics_generation(file_buffer.uri)
+        file_buffer._last_ls_sync_monotonic = perf_counter()
         self.server.notify.did_change_text_document(
             {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                 LSPConstants.TEXT_DOCUMENT: {
@@ -1548,6 +2145,9 @@ class SolidLanguageServer(ABC):
             file_buffer.contents, start_line=start["line"], start_col=start["character"], end_line=end["line"], end_col=end["character"]
         )
         file_buffer.contents = new_contents
+        file_buffer._synced_content_hash = hashlib.md5(new_contents.encode(file_buffer.encoding)).hexdigest()
+        file_buffer._uri_generation_before_last_sync = self._get_published_diagnostics_generation(file_buffer.uri)
+        file_buffer._last_ls_sync_monotonic = perf_counter()
         self.server.notify.did_change_text_document(
             {  # ty: ignore[invalid-argument-type]  # dict built from LSPConstants keys; shape matches the TypedDict
                 LSPConstants.TEXT_DOCUMENT: {
@@ -2464,6 +3064,121 @@ class SolidLanguageServer(ABC):
         if isinstance(contents, dict) and not contents.get("value"):
             return None
         return ls_types.Hover(**response)  # type: ignore
+
+    def request_call_hierarchy_prepare(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> list[lsp_types.CallHierarchyItem]:
+        """
+        Execute ``textDocument/prepareCallHierarchy`` at a 0-based ``(line, column)`` position.
+
+        Invariants:
+        - Opens ``relative_file_path`` via ``open_file`` and waits for initial cross-file reference
+          readiness before sending the LSP request.
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``SolidLSPException`` if the language server is not started or terminates;
+          returns ``[]`` if the server reports no call hierarchy item at the position.
+        """
+        if not self.server_started:
+            log.error("request_call_hierarchy_prepare called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        self._pre_open_for_cross_file_references()
+        with self.open_file(relative_file_path) as fb:
+            self._wait_for_cross_file_references_if_needed()
+            response = self.server.send.prepare_call_hierarchy(
+                {
+                    "textDocument": {"uri": fb.uri},
+                    "position": {"line": line, "character": column},
+                }
+            )
+        if not response:
+            return []
+        return list(response)
+
+    def request_incoming_calls(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> list[lsp_types.CallHierarchyIncomingCall]:
+        """
+        Execute ``textDocument/prepareCallHierarchy`` followed by ``callHierarchy/incomingCalls``
+        for all items resolved at the 0-based ``(line, column)`` position.
+
+        Invariants:
+        - Keeps ``relative_file_path`` open across both ``prepareCallHierarchy`` and ``incomingCalls``.
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``SolidLSPException`` if the language server is not started or terminates;
+          returns ``[]`` when no call hierarchy item or incoming calls exist.
+        """
+        if not self.server_started:
+            log.error("request_incoming_calls called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        self._pre_open_for_cross_file_references()
+        with self.open_file(relative_file_path) as fb:
+            self._wait_for_cross_file_references_if_needed()
+            items = self.server.send.prepare_call_hierarchy(
+                {
+                    "textDocument": {"uri": fb.uri},
+                    "position": {"line": line, "character": column},
+                }
+            )
+            if not items:
+                return []
+            incoming: list[lsp_types.CallHierarchyIncomingCall] = []
+            for item in items:
+                calls = self.server.send.incoming_calls({"item": item})
+                if calls:
+                    incoming.extend(calls)
+            return incoming
+
+    def request_outgoing_calls(
+        self,
+        relative_file_path: str,
+        line: int,
+        column: int,
+    ) -> list[lsp_types.CallHierarchyOutgoingCall]:
+        """
+        Execute ``textDocument/prepareCallHierarchy`` followed by ``callHierarchy/outgoingCalls``
+        for all items resolved at the 0-based ``(line, column)`` position.
+
+        Invariants:
+        - Keeps ``relative_file_path`` open across both ``prepareCallHierarchy`` and ``outgoingCalls``.
+        Threading:
+        - Intended to run on the serialized ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``SolidLSPException`` if the language server is not started or terminates;
+          returns ``[]`` when no call hierarchy item or outgoing calls exist.
+        """
+        if not self.server_started:
+            log.error("request_outgoing_calls called before Language Server started")
+            raise SolidLSPException("Language Server not started")
+
+        self._pre_open_for_cross_file_references()
+        with self.open_file(relative_file_path) as fb:
+            self._wait_for_cross_file_references_if_needed()
+            items = self.server.send.prepare_call_hierarchy(
+                {
+                    "textDocument": {"uri": fb.uri},
+                    "position": {"line": line, "character": column},
+                }
+            )
+            if not items:
+                return []
+            outgoing: list[lsp_types.CallHierarchyOutgoingCall] = []
+            for item in items:
+                calls = self.server.send.outgoing_calls({"item": item})
+                if calls:
+                    outgoing.extend(calls)
+            return outgoing
 
     def request_signature_help(self, relative_file_path: str, line: int, column: int) -> ls_types.SignatureHelp | None:
         """

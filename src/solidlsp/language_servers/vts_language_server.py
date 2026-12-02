@@ -147,6 +147,7 @@ class VtsLanguageServer(SolidLanguageServer):
                     "hover": {"dynamicRegistration": True, "contentFormat": ["markdown", "plaintext"]},
                     "signatureHelp": {"dynamicRegistration": True},
                     "codeAction": {"dynamicRegistration": True},
+                    "callHierarchy": {"dynamicRegistration": False},
                 },
                 "workspace": {
                     "workspaceFolders": True,

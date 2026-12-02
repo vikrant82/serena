@@ -9,6 +9,9 @@ excluded_tools:
   - rename_symbol
   - find_declaration
   - find_implementations
+  - find_incoming_calls
+  - find_outgoing_calls
+  - get_hover_info
   - get_diagnostics_for_file
   - get_diagnostics_for_symbol
 included_optional_tools:

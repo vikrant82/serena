@@ -3,11 +3,13 @@
 The implementation of language server (LSP)-backed operations.
 """
 
+import json
 import os
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from time import perf_counter
+from typing import TYPE_CHECKING, Any, Literal
 
 from serena.code_editor import LanguageServerCodeEditor
 from serena.lsp.lsp_diagnostics import GroupedDiagnostics
@@ -21,16 +23,20 @@ from serena.symbol import (
 from serena.tools import (
     FindDeclarationTool,
     FindImplementationsTool,
+    FindIncomingCallsTool,
+    FindOutgoingCallsTool,
     FindReferencingSymbolsTool,
     FindSymbolTool,
     GetDiagnosticsForFileTool,
     GetDiagnosticsForSymbolTool,
+    GetHoverInfoTool,
     GetSymbolsOverviewTool,
     RenameSymbolTool,
     RestartLanguageServerTool,
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import TextOutputUtils, find_text_coordinates
+from solidlsp import ls_types
 from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
 
 from ..facade import SUCCESS_RESULT, FacadeApi, ReferencedType, facade_method
@@ -282,22 +288,65 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
 
 class LspDiagnostics(RepresentableViaRenderer):
     """
-    Diagnostics grouped as `relative_path -> severity -> name_path -> diagnostics`; see `grouped.get_dict()`.
+    Diagnostics grouped as `relative_path -> severity -> name_path -> diagnostics` or structured
+    as a 0-based ``lsp_json`` payload (`{"file": ..., "diagnostics": [...], "others": [...]}`).
     """
 
     grouped: GroupedDiagnostics
 
-    def __init__(self, grouped: GroupedDiagnostics, renderer: "LspDiagnosticsRenderer"):
+    def __init__(
+        self,
+        grouped: GroupedDiagnostics,
+        renderer: "LspDiagnosticsRenderer",
+        lsp_json_payload: dict[str, Any] | None = None,
+    ):
         """
         :param grouped: the grouped diagnostics
         :param renderer: the renderer to use for representing the diagnostics
+        :param lsp_json_payload: optional 0-based LSP JSON payload when ``output_format == "lsp_json"``
         """
         super().__init__(renderer)
         self.grouped = grouped
+        self.lsp_json_payload = lsp_json_payload
 
 
 class LspDiagnosticsRenderer(Renderer[LspDiagnostics]):
     def render(self, obj: LspDiagnostics) -> str:
+        if obj.lsp_json_payload is not None:
+            payload = obj.lsp_json_payload
+            full_json = json.dumps(payload)
+            max_chars = self._get_max_answer_chars()
+            if max_chars <= 0 or len(full_json) <= max_chars:
+                return full_json
+
+            no_others_json = json.dumps(
+                {
+                    "file": payload["file"],
+                    "diagnostics": payload["diagnostics"],
+                    "others": [],
+                }
+            )
+            if len(no_others_json) <= max_chars:
+                return no_others_json
+
+            diagnostics = payload.get("diagnostics") or []
+            best_json = json.dumps({"file": payload["file"], "diagnostics": [], "others": []})
+            lo, hi = 1, len(diagnostics)
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate = json.dumps(
+                    {
+                        "file": payload["file"],
+                        "diagnostics": diagnostics[:mid],
+                        "others": [],
+                    }
+                )
+                if len(candidate) <= max_chars:
+                    best_json = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best_json
         return self._limit_length(self._to_json(obj.grouped.get_dict()))
 
 
@@ -373,8 +422,49 @@ class LspApi(FacadeApi):
     def _parse_kinds(kinds: Sequence[int]) -> Sequence[SymbolKind] | None:
         return [SymbolKind(k) for k in kinds] if kinds else None
 
-    def _create_diagnostics(self, grouped: GroupedDiagnostics, max_answer_chars: int) -> LspDiagnostics:
-        return LspDiagnostics(grouped, LspDiagnosticsRenderer(self._agent, max_answer_chars))
+    def _create_diagnostics(
+        self,
+        grouped: GroupedDiagnostics,
+        max_answer_chars: int,
+        lsp_json_payload: dict[str, Any] | None = None,
+    ) -> LspDiagnostics:
+        return LspDiagnostics(
+            grouped,
+            LspDiagnosticsRenderer(self._agent, max_answer_chars),
+            lsp_json_payload=lsp_json_payload,
+        )
+
+    def _limit_output_length(
+        self,
+        text: str,
+        max_answer_chars: int,
+        shortened_result_factories: list[Callable[[], str]] | None = None,
+    ) -> str:
+        limit = self._agent.serena_config.default_max_tool_answer_chars if max_answer_chars == -1 else max_answer_chars
+        return TextOutputUtils.limit_length(text, limit, shortened_result_factories=shortened_result_factories)
+
+    @staticmethod
+    def _format_lsp_diagnostic_dict(diag: ls_types.Diagnostic) -> dict[str, Any]:
+        rng = diag["range"]
+        formatted: dict[str, Any] = {
+            "range": {
+                "start": {
+                    "line": int(rng["start"]["line"]),
+                    "character": int(rng["start"]["character"]),
+                },
+                "end": {
+                    "line": int(rng["end"]["line"]),
+                    "character": int(rng["end"]["character"]),
+                },
+            },
+            "severity": int(diag.get("severity", ls_types.DiagnosticSeverity.Error)),
+            "message": str(diag["message"]),
+        }
+        if diag.get("source") is not None:
+            formatted["source"] = diag["source"]
+        if diag.get("code") is not None:
+            formatted["code"] = diag["code"]
+        return formatted
 
     # language server management
 
@@ -667,29 +757,136 @@ class LspApi(FacadeApi):
 
     @facade_method(uses_project_server=True, corresponding_tool=GetDiagnosticsForFileTool)
     def get_diagnostics_for_file(
-        self, relative_path: str, start_line: int = 0, end_line: int = -1, min_severity: int = 4, max_answer_chars: int = -1
+        self,
+        relative_path: str,
+        start_line: int = 0,
+        end_line: int = -1,
+        min_severity: int = 4,
+        max_answer_chars: int = -1,
+        keep_open: bool = True,
+        warm_only: bool = False,
+        deleted: bool = False,
+        output_format: Literal["grouped", "lsp_json"] = "grouped",
     ) -> LspDiagnostics:
         """
-        Gets diagnostics for a file.
+        Gets diagnostics for a file and manages working-set buffer pinning.
 
-        Diagnostics are grouped as `relative_path -> severity -> name_path -> diagnostics_results`.
-        If a diagnostic cannot be mapped to a symbol, it is grouped under the special name path `<file>`.
+        In ``grouped`` mode, diagnostics are grouped as ``relative_path -> severity -> name_path -> diagnostics_results``
+        (with unmapped diagnostics under ``<file>``). In ``lsp_json`` mode, returns a 0-based LSP diagnostics payload
+        ``{"file": relative_path, "diagnostics": [...], "others": [...]}`` including up to 5 other pinned working-set
+        files that currently have Error-level (``severity == 1``) diagnostics.
+
+        Invariants:
+        - Unsupported file extensions never raise; they return empty ``"{}"`` in ``grouped`` mode and
+          ``{"file": relative_path, "diagnostics": [], "others": []}`` in ``lsp_json`` mode.
+        - Push-diagnostics waiting is bounded (<= 3.0s) so ``TaskExecutor`` never blocks indefinitely.
+        Threading:
+        - Runs on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` if ``relative_path`` violates project trust boundaries or if line/severity/format
+          arguments are invalid.
 
         :param relative_path: the relative path to the file to inspect.
         :param start_line: the first 0-based line to include. Defaults to 0.
         :param end_line: the last 0-based line to include. Defaults to -1, which means until the end of the file.
         :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
             Diagnostics with lower-or-equal numeric severity are returned.
-        :return: the grouped diagnostics for the requested file.
+        :param max_answer_chars: maximum rendered character count; -1 uses the configured default.
+        :param keep_open: whether to pin ``relative_path`` open in the working-set LRU cache.
+        :param warm_only: when True, syncs filesystem changes, pins the file open in any matching LS, and returns ``"{}"`` immediately.
+        :param deleted: when True, unpins and closes the buffer if open, syncs filesystem changes, and returns ``"{}"`` immediately.
+        :param output_format: ``"grouped"`` or ``"lsp_json"``.
+        :return: diagnostics wrapper for the requested file.
         """
-        self._get_project().validate_relative_path(relative_path)
-        self._get_project().ls_sync_file_system_changes()
+        project = self._get_project()
+        project.validate_relative_path(relative_path)
+        if output_format not in ("grouped", "lsp_json"):
+            raise ValueError(f"Unsupported output_format {output_format!r}; expected 'grouped' or 'lsp_json'.")
 
-        symbol_retriever = self._create_symbol_retriever()
-        diagnostics = symbol_retriever.get_file_diagnostics(
-            relative_file_path=relative_path, start_line=start_line, end_line=end_line, min_severity=min_severity
+        ls_manager = project.get_language_server_manager_or_raise()
+
+        if deleted:
+            for ls in ls_manager.iter_language_servers():
+                ls.unpin_open_file(relative_path, clear_diagnostics=True)
+            project.ls_sync_file_system_changes()
+            return self._create_diagnostics(GroupedDiagnostics(), max_answer_chars)
+
+        suitable_ls = ls_manager.get_suitable_language_server(relative_path)
+
+        if warm_only:
+            project.ls_sync_file_system_changes()
+            if suitable_ls is not None:
+                suitable_ls.resync_open_files()
+                suitable_ls.pin_open_file(relative_path)
+            return self._create_diagnostics(GroupedDiagnostics(), max_answer_chars)
+
+        if suitable_ls is None:
+            if output_format == "lsp_json":
+                return self._create_diagnostics(
+                    GroupedDiagnostics(),
+                    max_answer_chars,
+                    lsp_json_payload={"file": relative_path, "diagnostics": [], "others": []},
+                )
+            return self._create_diagnostics(GroupedDiagnostics(), max_answer_chars)
+
+        _, target_uri = suitable_ls._resolve_buffer_path_and_uri(relative_path)
+        uri_gen_before_sync = suitable_ls.get_published_diagnostics_generation(relative_path)
+        with suitable_ls._pinned_lock:
+            existing_fb = suitable_ls.open_file_buffers.get(target_uri)
+            had_open_buffer_before_sync = existing_fb is not None and existing_fb._is_open_in_ls
+            buf_version_before_sync = (
+                existing_fb.version if (had_open_buffer_before_sync and existing_fb is not None) else None
+            )
+        with suitable_ls._published_diagnostics_condition:
+            total_gen_before = suitable_ls._published_diagnostics_generation
+
+        num_fs_changes = project.ls_sync_file_system_changes()
+        num_resynced = suitable_ls.resync_open_files()
+        changed_paths = ls_manager.get_last_synced_relative_paths()
+        norm_target = os.path.normpath(relative_path)
+        did_fs_mutate = (num_fs_changes > 0) or (num_resynced > 0)
+        did_other_fs_mutate = (num_resynced > 0) or any(
+            os.path.normpath(changed_rel) != norm_target for changed_rel in changed_paths
         )
 
+        t0 = perf_counter()
+        diagnostics, did_mutate = suitable_ls.request_working_set_file_diagnostics(
+            relative_file_path=relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            min_severity=min_severity,
+            keep_open=keep_open,
+            did_fs_mutate=did_fs_mutate,
+            total_gen_before_sync=total_gen_before,
+            max_wait_seconds=2.5,
+            uri_gen_before_sync=uri_gen_before_sync,
+            had_open_buffer_before_sync=had_open_buffer_before_sync,
+            buf_version_before_sync=buf_version_before_sync,
+            did_other_fs_mutate=did_other_fs_mutate,
+        )
+
+        if output_format == "lsp_json":
+            remaining_for_others = max(0.05, min(0.5, 2.9 - (perf_counter() - t0)))
+            other_errors = suitable_ls.get_pinned_files_error_diagnostics(
+                exclude_relative_path=relative_path,
+                max_files=5,
+                refresh_if_needed=did_mutate,
+                max_wait_seconds=remaining_for_others,
+            )
+            payload: dict[str, Any] = {
+                "file": relative_path,
+                "diagnostics": [self._format_lsp_diagnostic_dict(d) for d in diagnostics],
+                "others": [
+                    {
+                        "file": other_rel_path,
+                        "diagnostics": [self._format_lsp_diagnostic_dict(d) for d in other_diags],
+                    }
+                    for other_rel_path, other_diags in other_errors
+                ],
+            }
+            return self._create_diagnostics(GroupedDiagnostics(), max_answer_chars, lsp_json_payload=payload)
+
+        symbol_retriever = self._create_symbol_retriever()
         grouped_diagnostics = GroupedDiagnostics()
         for diagnostic in diagnostics:
             diag_start = diagnostic["range"]["start"]
@@ -700,6 +897,135 @@ class LspApi(FacadeApi):
             grouped_diagnostics.add(relative_path, name_path, diagnostic)
 
         return self._create_diagnostics(grouped_diagnostics, max_answer_chars)
+
+    @facade_method(uses_project_server=True, corresponding_tool=FindIncomingCallsTool)
+    def find_incoming_calls(
+        self,
+        relative_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Finds incoming callers of the symbol at ``name_path`` or 0-based ``(line, column)`` in ``relative_path``.
+
+        Invariants:
+        - Excludes module-level import statements and ignored project/language-server paths.
+        - Returns enclosing caller symbols with ``symbol_line`` (0-based), ``symbol_line_1based`` (1-based),
+          and ``call_sites`` entries containing ``line`` (0-based), ``line_1based`` (1-based), ``column``, and inline ``snippet``.
+        Threading:
+        - Runs on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` if neither ``name_path`` nor both ``(line, column)`` are supplied,
+          or if ``relative_path`` violates project trust or has no matching language server.
+
+        :param relative_path: relative path to the file containing the target symbol.
+        :param name_path: optional name path of the symbol within ``relative_path``.
+        :param line: optional 0-based line number when ``name_path`` is omitted.
+        :param column: optional 0-based column number when ``name_path`` is omitted.
+        :param max_answer_chars: maximum rendered character count; -1 uses the configured default.
+        :return: JSON array string of incoming callers with 0-based/1-based lines and inline call-site snippets.
+        """
+        project = self._get_project()
+        project.validate_relative_path(relative_path)
+        project.ls_sync_file_system_changes()
+        symbol_retriever = self._create_symbol_retriever()
+        callers = symbol_retriever.find_incoming_calls(
+            relative_file_path=relative_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+        )
+        return self._limit_output_length(
+            TextOutputUtils.to_json(callers),
+            max_answer_chars,
+            shortened_result_factories=[lambda: f"Found {len(callers)} incoming caller(s)."],
+        )
+
+    @facade_method(uses_project_server=True, corresponding_tool=FindOutgoingCallsTool)
+    def find_outgoing_calls(
+        self,
+        relative_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Finds outgoing callees invoked by the symbol at ``name_path`` or 0-based ``(line, column)`` in ``relative_path``.
+
+        Invariants:
+        - Excludes module-level import statements and ignored project/language-server paths.
+        - Reports ``symbol_line`` (0-based) and ``symbol_line_1based`` (1-based) on the callee, plus ``call_sites``
+          in the caller file with ``line`` (0-based), ``line_1based`` (1-based), ``column``, and inline ``snippet``.
+        Threading:
+        - Runs on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` if neither ``name_path`` nor both ``(line, column)`` are supplied,
+          or if ``relative_path`` violates project trust or has no matching language server.
+
+        :param relative_path: relative path to the file containing the caller symbol.
+        :param name_path: optional name path of the symbol within ``relative_path``.
+        :param line: optional 0-based line number when ``name_path`` is omitted.
+        :param column: optional 0-based column number when ``name_path`` is omitted.
+        :param max_answer_chars: maximum rendered character count; -1 uses the configured default.
+        :return: JSON array string of outgoing callees with 0-based/1-based lines and inline call-site snippets.
+        """
+        project = self._get_project()
+        project.validate_relative_path(relative_path)
+        project.ls_sync_file_system_changes()
+        symbol_retriever = self._create_symbol_retriever()
+        callees = symbol_retriever.find_outgoing_calls(
+            relative_file_path=relative_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+        )
+        return self._limit_output_length(
+            TextOutputUtils.to_json(callees),
+            max_answer_chars,
+            shortened_result_factories=[lambda: f"Found {len(callees)} outgoing callee(s)."],
+        )
+
+    @facade_method(uses_project_server=True, corresponding_tool=GetHoverInfoTool)
+    def get_hover_info(
+        self,
+        relative_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Retrieves hover documentation/signature markdown at ``name_path`` or 0-based ``(line, column)`` in ``relative_path``.
+
+        Invariants:
+        - Returns stripped hover text or ``""`` if no hover information is available.
+        Threading:
+        - Runs on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+        Error behavior:
+        - Raises ``ValueError`` if neither ``name_path`` nor both ``(line, column)`` are supplied,
+          or if ``relative_path`` violates project trust or has no matching language server.
+
+        :param relative_path: relative path to the file containing the target symbol or expression.
+        :param name_path: optional name path of the symbol within ``relative_path``.
+        :param line: optional 0-based line number when ``name_path`` is omitted.
+        :param column: optional 0-based column number when ``name_path`` is omitted.
+        :param max_answer_chars: maximum rendered character count; -1 uses the configured default.
+        :return: hover markdown/contents string, or ``""`` if none.
+        """
+        project = self._get_project()
+        project.validate_relative_path(relative_path)
+        project.ls_sync_file_system_changes()
+        symbol_retriever = self._create_symbol_retriever()
+        info = symbol_retriever.get_hover_info(
+            relative_file_path=relative_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+        )
+        return self._limit_output_length(info, max_answer_chars)
 
     @facade_method(uses_project_server=True, optional=True, corresponding_tool=GetDiagnosticsForSymbolTool)
     def get_diagnostics_for_symbol(

@@ -3,7 +3,7 @@ Language server-related tools
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from serena.symbol import SymbolDictGrouper
 from serena.tools import (
@@ -278,7 +278,16 @@ class FindDeclarationTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
 
 class GetDiagnosticsForFileTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
     """
-    Gets diagnostics for a file, grouped by symbol.
+    Retrieves diagnostics for a file (grouped by symbol or as 0-based LSP JSON with working-set
+    cross-file error reporting) and manages bounded working-set buffer pinning.
+
+    Invariants:
+    - Unsupported file extensions return empty diagnostics cleanly without raising errors.
+    - Push-diagnostics waits are strictly bounded (<= 3.0s) so ``TaskExecutor`` never stalls.
+    Threading:
+    - Executed on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+    Error behavior:
+    - Raises ``ValueError`` for paths outside untrusted project roots or invalid line/severity/format inputs.
     """
 
     def apply(
@@ -288,10 +297,16 @@ class GetDiagnosticsForFileTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         end_line: int = -1,
         min_severity: int = 4,
         max_answer_chars: int = -1,
+        keep_open: bool = True,
+        warm_only: bool = False,
+        deleted: bool = False,
+        output_format: Literal["grouped", "lsp_json"] = "grouped",
     ) -> str:
         """
-        Gets diagnostics for a file. Diagnostics are grouped as `relative_path -> severity -> name_path -> diagnostics_results`.
-        If a diagnostic cannot be mapped to a symbol, it is grouped under the special name path `<file>`.
+        Gets diagnostics for a file. In ``grouped`` mode, diagnostics are grouped as
+        ``relative_path -> severity -> name_path -> diagnostics_results`` (using ``<file>`` when unmapped).
+        In ``lsp_json`` mode, returns ``{"file": ..., "diagnostics": [...], "others": [...]}`` including
+        up to 5 other pinned working-set files with Error-level (``severity == 1``) diagnostics.
 
         :param relative_path: the relative path to the file to inspect.
         :param start_line: the first 0-based line to include. Defaults to 0.
@@ -299,14 +314,151 @@ class GetDiagnosticsForFileTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param min_severity: minimum LSP severity to include, where 1=Error, 2=Warning, 3=Information, 4=Hint.
             Diagnostics with lower-or-equal numeric severity are returned.
         :param max_answer_chars: max result length; -1 for default
-        :return: grouped diagnostics for the requested file.
+        :param keep_open: whether to pin the file open in the bounded working-set LRU cache. Defaults to True.
+        :param warm_only: when True, syncs filesystem changes, pins the file open in any matching LS, and returns ``"{}"`` immediately.
+        :param deleted: when True, unpins and closes the buffer if open, syncs filesystem changes, and returns ``"{}"`` immediately.
+        :param output_format: ``"grouped"`` (default) or ``"lsp_json"`` for raw 0-based LSP diagnostics plus cross-file ``others``.
+        :return: diagnostics formatted according to ``output_format``, or ``"{}"`` for ``warm_only`` / ``deleted``.
         """
         return (
             self._api()
             .get_diagnostics_for_file(
-                relative_path, start_line=start_line, end_line=end_line, min_severity=min_severity, max_answer_chars=max_answer_chars
+                relative_path,
+                start_line=start_line,
+                end_line=end_line,
+                min_severity=min_severity,
+                max_answer_chars=max_answer_chars,
+                keep_open=keep_open,
+                warm_only=warm_only,
+                deleted=deleted,
+                output_format=output_format,
             )
             .represent()
+        )
+
+
+class FindIncomingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
+    """
+    Finds incoming callers of a symbol via LSP ``prepareCallHierarchy`` -> ``incomingCalls``.
+
+    Invariants:
+    - Excludes module-level import statements and ignored paths, returning enclosing caller symbols
+      with 0-based/1-based lines and inline call-site snippets.
+    Threading:
+    - Executed on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+    Error behavior:
+    - Raises ``ValueError`` if neither ``name_path`` nor both 0-based ``(line, column)`` are provided,
+      or if the file/symbol cannot be resolved.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Finds incoming calls (callers) to the symbol identified by ``name_path`` or 0-based ``(line, column)``
+        in ``relative_path`` using LSP call hierarchy.
+
+        :param relative_path: relative path to the file containing the target symbol.
+        :param name_path: optional name path of the symbol within ``relative_path``.
+        :param line: optional 0-based line number of the symbol identifier when ``name_path`` is omitted.
+        :param column: optional 0-based column number of the symbol identifier when ``name_path`` is omitted.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: JSON list of callers with ``from_symbol``, ``kind``, ``relative_path``, ``symbol_line`` (0-based) + ``symbol_line_1based`` (1-based), and ``call_sites`` with ``line`` (0-based), ``line_1based`` (1-based), ``column``, and inline ``snippet`` preview (no ``grep`` needed for line numbers or call previews).
+        """
+        return self._api().find_incoming_calls(
+            relative_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+            max_answer_chars=max_answer_chars,
+        )
+
+
+class FindOutgoingCallsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
+    """
+    Finds outgoing callees invoked by a symbol via LSP ``prepareCallHierarchy`` -> ``outgoingCalls``.
+
+    Invariants:
+    - Excludes module-level import statements and ignored paths, reporting 0-based/1-based ``symbol_line``
+      and caller-file ``call_sites`` with inline call-site snippets.
+    Threading:
+    - Executed on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+    Error behavior:
+    - Raises ``ValueError`` if neither ``name_path`` nor both 0-based ``(line, column)`` are provided,
+      or if the file/symbol cannot be resolved.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Finds outgoing calls (callees) made from the symbol identified by ``name_path`` or 0-based
+        ``(line, column)`` in ``relative_path`` using LSP call hierarchy.
+
+        :param relative_path: relative path to the file containing the caller symbol.
+        :param name_path: optional name path of the symbol within ``relative_path``.
+        :param line: optional 0-based line number of the symbol identifier when ``name_path`` is omitted.
+        :param column: optional 0-based column number of the symbol identifier when ``name_path`` is omitted.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: JSON list of callees with ``to_symbol``, ``kind``, ``relative_path``, ``symbol_line`` (0-based) + ``symbol_line_1based`` (1-based), and ``call_sites`` with ``line`` (0-based), ``line_1based`` (1-based), ``column``, and inline ``snippet`` preview (no ``grep`` needed for line numbers or call previews).
+        """
+        return self._api().find_outgoing_calls(
+            relative_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+            max_answer_chars=max_answer_chars,
+        )
+
+
+class GetHoverInfoTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
+    """
+    Retrieves hover type/signature/docstring markdown for a symbol or position via LSP ``textDocument/hover``.
+
+    Invariants:
+    - Returns stripped hover text or ``""`` when no hover information exists at the target position.
+    Threading:
+    - Executed on the serialized ``SerenaAgent`` ``TaskExecutor`` thread.
+    Error behavior:
+    - Raises ``ValueError`` if neither ``name_path`` nor both 0-based ``(line, column)`` are provided,
+      or if the file/symbol cannot be resolved.
+    """
+
+    def apply(
+        self,
+        relative_path: str,
+        name_path: str = "",
+        line: int | None = None,
+        column: int | None = None,
+        max_answer_chars: int = -1,
+    ) -> str:
+        """
+        Gets hover documentation and type signature for the symbol identified by ``name_path`` or
+        0-based ``(line, column)`` in ``relative_path``.
+
+        :param relative_path: relative path to the file containing the target symbol or expression.
+        :param name_path: optional name path of the symbol within ``relative_path``.
+        :param line: optional 0-based line number when ``name_path`` is omitted.
+        :param column: optional 0-based column number when ``name_path`` is omitted.
+        :param max_answer_chars: max result length; -1 for default.
+        :return: hover markdown/contents string, or empty string if none is available.
+        """
+        return self._api().get_hover_info(
+            relative_path,
+            name_path=name_path,
+            line=line,
+            column=column,
+            max_answer_chars=max_answer_chars,
         )
 
 

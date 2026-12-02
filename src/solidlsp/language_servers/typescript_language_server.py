@@ -445,6 +445,7 @@ class TypeScriptLanguageServer(SolidLanguageServer):
                     "signatureHelp": {"dynamicRegistration": True},
                     "codeAction": {"dynamicRegistration": True},
                     "rename": {"dynamicRegistration": True, "prepareSupport": True},
+                    "callHierarchy": {"dynamicRegistration": False},
                     "publishDiagnostics": {"relatedInformation": True},
                 },
                 "workspace": {
