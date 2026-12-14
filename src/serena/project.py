@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -18,6 +19,7 @@ from serena.config.serena_config import (
 )
 from serena.language_backend import LanguageBackend
 from serena.ls_manager import LanguageServerFactory, LanguageServerManager
+from serena.lsp.shared_startup import SharedLspStartupState
 from serena.memories.memory_manager import MemoryManager
 from serena.util.file_proxy import FileCollection, FileProxy
 from serena.util.file_system import GitignoreParser, ScanResult, dir_entry_from_path, match_path, walk_dir_entries
@@ -666,25 +668,152 @@ class Project(ToStringMixin):
             source_file_path=relative_file_path,
         )
 
+    def uses_shared_lsp_startup(self) -> bool:
+        """
+        :return: whether this project belongs to an agent session with active shared LSP startup ownership
+        """
+        return self._agent is not None and self._agent.shared_lsp_startup is not None
+
+    def validate_real_lsp_tool_timeout(self) -> float | None:
+        """
+        Validate ``tool_timeout`` against the 10-second minimum required for real language-server calls.
+
+        :return: per-request language server timeout in seconds, or ``None`` when unbounded
+        """
+        tool_timeout = self.serena_config.tool_timeout
+        if tool_timeout is None or tool_timeout < 0:
+            return None
+        if tool_timeout < 10:
+            raise ValueError(f"Tool timeout must be at least 10 seconds, but is {tool_timeout} seconds")
+        return tool_timeout - 5  # the LS timeout is for a single call, it should be smaller than the tool timeout
+
+    def validate_shared_lsp_admission(self) -> None:
+        """
+        Settle asynchronous language detection and validate static LSP settings on admission.
+        """
+        self.project_config.await_asynchronous_completion()
+        if self.project_config.language_servers:
+            self.validate_real_lsp_tool_timeout()
+
+    def ensure_can_spawn_language_server(self) -> None:
+        """
+        Raise if shared LSP startup is active and not in ``READY`` state, preventing early or post-shutdown
+        language server creation or restart.
+        """
+        if self._agent is None or self._agent.shared_lsp_startup is None:
+            return
+        agent = self._agent
+        startup = agent.shared_lsp_startup
+        assert startup is not None
+        readiness_error = startup.non_ready_error(
+            project_name=self.project_name,
+            log_instructions_getter=agent.get_log_inspection_instructions,
+        )
+        if readiness_error is not None:
+            raise RuntimeError(readiness_error)
+
+    def publish_language_server_manager(self, manager: LanguageServerManager) -> None:
+        """
+        Publish a started language server manager onto this project instance.
+
+        :param manager: started language server manager
+        """
+        self._language_server_manager_init_error = None
+        self.language_server_manager = manager
+
+    def record_language_server_manager_init_error(self, error: Exception) -> None:
+        """
+        Record an initialization error for this project's language server manager.
+
+        :param error: initialization error encountered during startup
+        """
+        self._language_server_manager_init_error = error
+
+    def notify_language_server_state_changed(self) -> None:
+        """
+        Notify the owning agent that language server state has changed, if attached.
+        """
+        if self._agent is not None:
+            self._agent._on_config_changed()
+
+    def _prepare_language_server_factory(self, *, allow_no_worker_short_timeout: bool) -> LanguageServerFactory:
+        # ensure that the project configuration, particularly the list of languages, is complete
+        self.project_config.await_asynchronous_completion()
+
+        # determine timeout to use for LS calls
+        if allow_no_worker_short_timeout and not self.project_config.language_servers:
+            tool_timeout = self.serena_config.tool_timeout
+            if tool_timeout is not None and 0 <= tool_timeout < 10:
+                ls_timeout = None
+            else:
+                ls_timeout = self.validate_real_lsp_tool_timeout()
+        else:
+            ls_timeout = self.validate_real_lsp_tool_timeout()
+
+        # merge project-specific LS settings only for trusted project paths
+        is_trusted = self.is_trusted()
+        ls_specific_settings = dict(self.serena_config.ls_specific_settings)
+        if self.project_config.ls_specific_settings:
+            if is_trusted:
+                ls_specific_settings = merge_ls_specific_settings(
+                    self.serena_config.ls_specific_settings, self.project_config.ls_specific_settings
+                )
+            else:
+                log.warning(
+                    f"Project path {self.project_root} is not trusted, ignoring LS-specific settings from project configuration. "
+                    "To trust the project, modify the trusted path patterns in the global configuration."
+                )
+        return LanguageServerFactory(
+            project_root=self.project_root,
+            project_config=self.project_config,
+            project_data_path=self._serena_data_folder,
+            encoding=self.project_config.encoding,
+            ignored_patterns=self._ignored_patterns,
+            ls_timeout=ls_timeout,
+            ls_specific_settings=ls_specific_settings,
+            trace_lsp_communication=self.serena_config.trace_lsp_communication,
+            is_project_trusted=is_trusted,
+        )
+
+    def build_language_server_manager(
+        self,
+        *,
+        startup_process_scope: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> LanguageServerManager:
+        """
+        Build and start an unpublished language server manager for the project.
+
+        :param startup_process_scope: optional factory returning a per-thread context manager entered
+            around manager construction, per-language startup threads, and group cleanup
+        :return: the started, unpublished language server manager
+        """
+        scope_factory: Callable[[], AbstractContextManager[None]] = (
+            startup_process_scope if startup_process_scope is not None else nullcontext
+        )
+        allow_no_worker_short_timeout = startup_process_scope is not None and self.uses_shared_lsp_startup()
+        with scope_factory():
+            factory = self._prepare_language_server_factory(
+                allow_no_worker_short_timeout=allow_no_worker_short_timeout,
+            )
+        log.info(f"Creating language server manager for {self.project_root}")
+        return LanguageServerManager.from_languages(
+            self.project_config.language_servers,
+            factory,
+            self,
+            startup_process_scope=startup_process_scope,
+        )
+
     def create_language_server_manager(self) -> LanguageServerManager:
         """
         Creates the language server manager for the project, starting one language server per configured programming language.
 
         :return: the language server manager, which is also stored in the project instance
         """
+        self.ensure_can_spawn_language_server()
         try:
-            # ensure that the project configuration, particularly the list of languages is complete,
-            # despite asynchronous first-time project configuration generation (which may not have completed yet)
+            # validate configuration and legacy timeout requirements before stopping any existing manager
             self.project_config.await_asynchronous_completion()
-
-            # determine timeout to use for LS calls
-            tool_timeout = self.serena_config.tool_timeout
-            if tool_timeout is None or tool_timeout < 0:
-                ls_timeout = None
-            else:
-                if tool_timeout < 10:
-                    raise ValueError(f"Tool timeout must be at least 10 seconds, but is {tool_timeout} seconds")
-                ls_timeout = tool_timeout - 5  # the LS timeout is for a single call, it should be smaller than the tool timeout
+            self.validate_real_lsp_tool_timeout()
 
             # if there is an existing instance, stop its language servers first
             if self.language_server_manager is not None:
@@ -692,32 +821,8 @@ class Project(ToStringMixin):
                 self.language_server_manager.stop_all()
                 self.language_server_manager = None
 
-            log.info(f"Creating language server manager for {self.project_root}")
             self._language_server_manager_init_error = None
-            is_trusted = self.is_trusted()
-            ls_specific_settings = dict(self.serena_config.ls_specific_settings)
-            if self.project_config.ls_specific_settings:
-                if is_trusted:
-                    ls_specific_settings = merge_ls_specific_settings(
-                        self.serena_config.ls_specific_settings, self.project_config.ls_specific_settings
-                    )
-                else:
-                    log.warning(
-                        f"Project path {self.project_root} is not trusted, ignoring LS-specific settings from project configuration. "
-                        "To trust the project, modify the trusted path patterns in the global configuration."
-                    )
-            factory = LanguageServerFactory(
-                project_root=self.project_root,
-                project_config=self.project_config,
-                project_data_path=self._serena_data_folder,
-                encoding=self.project_config.encoding,
-                ignored_patterns=self._ignored_patterns,
-                ls_timeout=ls_timeout,
-                ls_specific_settings=ls_specific_settings,
-                trace_lsp_communication=self.serena_config.trace_lsp_communication,
-                is_project_trusted=is_trusted,
-            )
-            self.language_server_manager = LanguageServerManager.from_languages(self.project_config.language_servers, factory, self)
+            self.language_server_manager = self.build_language_server_manager()
             return self.language_server_manager
         except Exception as e:
             self._language_server_manager_init_error = e
@@ -728,6 +833,16 @@ class Project(ToStringMixin):
         :return: a status string describing the state of the language server manager; if its initialisation resulted in an
             error, the error message is included in the status string
         """
+        if self._agent is not None and self._agent.shared_lsp_startup is not None:
+            startup_state = self._agent.shared_lsp_startup.state
+            if startup_state == SharedLspStartupState.STARTING:
+                return "starting"
+            if startup_state == SharedLspStartupState.STOPPING:
+                return "stopping"
+            if startup_state == SharedLspStartupState.FAILED:
+                if self._language_server_manager_init_error is not None:
+                    return f"error ({self._language_server_manager_init_error})"
+                return "unavailable"
         if self.language_server_manager is None:
             if self._language_server_manager_init_error is not None:
                 return f"error ({self._language_server_manager_init_error})"
@@ -737,6 +852,19 @@ class Project(ToStringMixin):
             return "ready"
 
     def get_language_server_manager_or_raise(self) -> LanguageServerManager:
+        if self._agent is not None and self._agent.shared_lsp_startup is not None:
+            agent = self._agent
+            startup = agent.shared_lsp_startup
+            assert startup is not None
+            readiness_error = startup.non_ready_error(
+                project_name=self.project_name,
+                log_instructions_getter=agent.get_log_inspection_instructions,
+            )
+            if readiness_error is not None:
+                raise RuntimeError(readiness_error)
+            if self.language_server_manager is None:
+                raise RuntimeError(f"{startup.UNAVAILABLE_MESSAGE_FRAGMENT} for project '{self.project_name}'. Serena is shutting down.")
+            return self.language_server_manager
         if self.language_server_manager is None:
             msg = TextBuilder("The language server manager is not initialized, indicating a problem during project initialisation.")
             if self._language_server_manager_init_error is not None:
@@ -757,9 +885,16 @@ class Project(ToStringMixin):
 
         :param ls_id: the language server to add
         """
+        self.ensure_can_spawn_language_server()
         if ls_id in self.project_config.language_servers:
             log.info(f"Language server {ls_id.get_key()} is already present in the project configuration.")
             return
+
+        # enforce the real-LSP timeout minimum before spawning or persisting on the opted-in path
+        if self.uses_shared_lsp_startup():
+            ls_timeout = self.validate_real_lsp_tool_timeout()
+            if self.language_server_manager is not None and self.language_server_manager._language_server_factory is not None:
+                self.language_server_manager._language_server_factory.ls_timeout = ls_timeout
 
         # start the language server (if the LS manager is active)
         if self.language_server_manager is None:
@@ -780,6 +915,7 @@ class Project(ToStringMixin):
 
         :param ls_id: the language server to remove
         """
+        self.ensure_can_spawn_language_server()
         if ls_id not in self.project_config.language_servers:
             log.info(f"Language {ls_id.get_key()} is not present in the project configuration.")
             return

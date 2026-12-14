@@ -348,9 +348,14 @@ class MemoryManager:
         if hard_cap and body_bytes > hard_cap:
             if not (old_body_bytes > hard_cap and body_bytes <= old_body_bytes):
                 heading_lines = "\n".join(f"{h.raw_heading} · {format_tokens(h.tokens)}" for h in extract_headings(serialized)[:5])
+                ratchet_detail = (
+                    f" The stored body is {old_body_bytes} bytes; an already oversized body cannot increase in size."
+                    if old_body_bytes > hard_cap
+                    else ""
+                )
                 raise ValueError(
                     f"Memory {name} body is {body_bytes} bytes ({format_tokens(est_tokens(body_bytes))}); hard cap is "
-                    f"{hard_cap} bytes. Heading sizes:\n{heading_lines}\nSuggested leaves: {self._suggested_leaves(name, serialized)}"
+                    f"{hard_cap} bytes.{ratchet_detail} Heading sizes:\n{heading_lines}\nSuggested leaves: {self._suggested_leaves(name, serialized)}"
                 )
         warnings = []
         if hard_cap and body_bytes > hard_cap and old_body_bytes > hard_cap and body_bytes <= old_body_bytes:

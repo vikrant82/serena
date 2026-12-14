@@ -57,8 +57,9 @@ def parse_updated_timestamp(value: str) -> float | None:
 
 def _normalize_tag(tag: str) -> str:
     normalized = tag.strip().lower()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", normalized):
-        raise ValueError(f"Invalid memory tag: {tag!r}")
+    pattern = r"[a-z0-9][a-z0-9_-]*"
+    if not re.fullmatch(pattern, normalized):
+        raise ValueError(f"Invalid memory tag: {tag!r}. After trimming and lowercasing, use {pattern} (e.g. 'patch-2-45').")
     return normalized
 
 

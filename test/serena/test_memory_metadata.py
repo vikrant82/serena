@@ -72,6 +72,16 @@ def test_normalize_tags_supports_replace_clear_and_deltas_and_rejects_bad_chars(
         normalize_tags((), ["bad tag"])
 
 
+def test_invalid_memory_tag_explains_allowed_pattern() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        normalize_tags((), ["patch-2.45"])
+
+    message = str(exc_info.value)
+    assert "'patch-2.45'" in message
+    assert "[a-z0-9][a-z0-9_-]*" in message
+    assert "patch-2-45" in message
+
+
 def test_extract_headings_ignores_fenced_comments_and_preserves_crlf_lines() -> None:
     raw = (
         "---\r\ndescription: sample\r\n---\r\n"

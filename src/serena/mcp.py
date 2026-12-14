@@ -31,6 +31,7 @@ from serena.config.context_mode import SerenaAgentContext
 from serena.config.serena_config import AgentInterface, ModeSelectionDefinition, SerenaConfig
 from serena.constants import DEFAULT_CONTEXT, SERENA_LOG_FORMAT
 from serena.language_backend import LanguageBackend
+from serena.lsp.shared_startup import SharedLspStartup
 from serena.tools import Tool, ToolCallError
 from serena.util.exception import show_fatal_exception_safe
 from serena.util.logging import MemoryLogHandler
@@ -343,7 +344,12 @@ class SerenaMCPFactory:
             log.info(f"Starting MCP server with {len(mcp._tool_manager._tools)} tools: {list(mcp._tool_manager._tools.keys())}")
 
     def _create_serena_agent(
-        self, serena_config: SerenaConfig, modes: ModeSelectionDefinition | None = None, project_activation_error: str | None = None
+        self,
+        serena_config: SerenaConfig,
+        modes: ModeSelectionDefinition | None = None,
+        project_activation_error: str | None = None,
+        *,
+        shared_lsp_startup: SharedLspStartup | None = None,
     ) -> SerenaAgent:
         return SerenaAgent(
             project=self.project,
@@ -352,6 +358,7 @@ class SerenaMCPFactory:
             modes=modes,
             memory_log_handler=self.memory_log_handler,
             project_activation_error=project_activation_error,
+            shared_lsp_startup=shared_lsp_startup,
         )
 
     def create_mcp_server(
@@ -366,6 +373,8 @@ class SerenaMCPFactory:
         trace_lsp_communication: bool | None = None,
         tool_timeout: float | None = None,
         project_activation_error: str | None = None,
+        *,
+        shared_lsp_startup: SharedLspStartup | None = None,
     ) -> FastMCP:
         """
         Create an MCP server with process-isolated SerenaAgent to prevent asyncio contamination.
@@ -383,6 +392,7 @@ class SerenaMCPFactory:
             This is useful for debugging language server issues.
         :param tool_timeout: Timeout in seconds for tool execution. If not specified, will take the value from the serena configuration.
         :param project_activation_error: an initial project activation error to report back to the client
+        :param shared_lsp_startup: optional shared LSP startup lifecycle owner for pinned single-project ``tools`` sessions
         """
         try:
             config = SerenaConfig.from_config_file()
@@ -406,7 +416,12 @@ class SerenaMCPFactory:
             if agent_interface is not None:
                 config.agent_interface = agent_interface
 
-            self.agent = self._create_serena_agent(config, modes=mode_selection_def, project_activation_error=project_activation_error)
+            self.agent = self._create_serena_agent(
+                config,
+                modes=mode_selection_def,
+                project_activation_error=project_activation_error,
+                shared_lsp_startup=shared_lsp_startup,
+            )
 
         except Exception as e:
             show_fatal_exception_safe(e)

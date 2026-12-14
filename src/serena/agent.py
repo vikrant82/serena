@@ -47,6 +47,7 @@ from serena.dashboard.dashboard_tray_manager import SerenaDashboardTrayManager
 from serena.dashboard.dashboard_viewer import SerenaDashboardViewer, open_url_in_browser
 from serena.language_backend import BuiltinLanguageBackend, LanguageBackend
 from serena.ls_manager import LanguageServerManager
+from serena.lsp.shared_startup import SharedLspStartup
 from serena.memories.memory_manager import MemoryManager
 from serena.project import Project
 from serena.prompt_factory import SerenaPromptFactory
@@ -598,6 +599,7 @@ class SerenaAgent:
         context: SerenaAgentContext | None = None,
         modes: ModeSelectionDefinition | None = None,
         memory_log_handler: MemoryLogHandler | None = None,
+        shared_lsp_startup: SharedLspStartup | None = None,
     ):
         """
         :param project: the project to load immediately or None to not load any project; may be a path to the project or a name of
@@ -611,8 +613,12 @@ class SerenaAgent:
         :param modes: mode selection definition to apply for this session
         :param memory_log_handler: a MemoryLogHandler instance from which to read log messages; if None, a new one will be created
             if necessary.
+        :param shared_lsp_startup: optional shared LSP startup lifecycle owner; activated only when the effective session
+            uses a pinned single-project context, the ``tools`` interface, and the ``LSP`` backend
         """
         self._active_project: Project | None = None  # NOTE: field name used in __del__
+        self._requested_shared_lsp_startup: SharedLspStartup | None = shared_lsp_startup
+        self._shared_lsp_startup: SharedLspStartup | None = None
         self._project_activation_callback = project_activation_callback
         self._project_activation_error: str | None = project_activation_error
         self._gui_log_viewer: Optional["GuiLogViewer"] = None
@@ -733,6 +739,7 @@ class SerenaAgent:
             except Exception as e:
                 log.error(f"Error activating project '{project}' at startup: {e}", exc_info=e)
                 self._project_activation_error = str(e)
+        self._requested_shared_lsp_startup = None
         self._update_active_modes()
 
         # determine whether we are operating in a single-project session, i.e. the project that was activated at startup
@@ -913,6 +920,13 @@ class SerenaAgent:
             and a project at startup
         """
         return self._is_single_project
+
+    @property
+    def shared_lsp_startup(self) -> SharedLspStartup | None:
+        """
+        :return: the active shared LSP startup lifecycle owner for this session, or ``None`` for the legacy path
+        """
+        return self._shared_lsp_startup
 
     def get_agent_interface(self) -> AgentInterface:
         return self._agent_interface
@@ -1480,11 +1494,28 @@ class SerenaAgent:
             log.info(f"Switching language backend from {self._language_backend} to {project_backend} for project '{project.project_name}'")
             self._language_backend = project_backend
 
+        if self._shared_lsp_startup is not None:
+            raise RuntimeError("Cannot switch projects while shared LSP startup ownership is active")
+
+        effective_interface = self.serena_config.determine_agent_interface(project.project_config)
+        selected_shared_startup: SharedLspStartup | None = None
+        if (
+            self._requested_shared_lsp_startup is not None
+            and self._context.single_project
+            and self._agent_interface.is_tools()
+            and effective_interface.is_tools()
+            and self._language_backend.is_lsp()
+        ):
+            project.validate_shared_lsp_admission()
+            selected_shared_startup = self._requested_shared_lsp_startup
+
         # shut down the previously active project to release its language server processes
         if self._active_project is not None:
             log.info(f"Shutting down previously active project '{self._active_project.project_name}' before switching")
             self._active_project.shutdown()
 
+        self._shared_lsp_startup = selected_shared_startup
+        self._requested_shared_lsp_startup = None
         self._active_project = project
         project.set_agent(self)
 
@@ -1500,9 +1531,17 @@ class SerenaAgent:
         if update_active_tools:
             self._update_active_tools()
 
-        def init_project_services() -> None:
-            self._run_project_activation_command(project)
-            self._language_backend.init_active_project(self)
+        if selected_shared_startup is not None:
+
+            def init_project_services() -> None:
+                self._run_project_activation_command(project)
+                selected_shared_startup.submit(project)
+
+        else:
+
+            def init_project_services() -> None:
+                self._run_project_activation_command(project)
+                self._language_backend.init_active_project(self)
 
         # initialise the project's language backend in the background
         self.issue_task(init_project_services)
@@ -1704,6 +1743,8 @@ class SerenaAgent:
         Shutdown handler of the agent, freeing resources and stopping background tasks.
         """
         log.info("SerenaAgent is shutting down ...")
+        if self._shared_lsp_startup is not None:
+            self._shared_lsp_startup.begin_shutdown()
         # apply shutdown depending on allocated resources, handling quick ones first (dashboard manager & GUI viewer)
         if self._gui_log_viewer:
             log.info("Stopping the GUI log window ...")

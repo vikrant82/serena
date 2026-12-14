@@ -988,6 +988,28 @@ class TestMemoryV2EditsAndCaps:
         assert "legacy ratchet" not in res
         assert "soft cap" not in res
 
+    def test_oversized_core_growth_error_explains_stored_size_reference(self, isolated_manager: MemoryManager) -> None:
+        original = "# Core\n" + "x" * 9345
+        _write(isolated_manager, "core", original)
+
+        with pytest.raises(ValueError) as exc_info:
+            isolated_manager.edit_memory("core", needle="# Core", repl="# Core " + "a" * 25)
+
+        message = str(exc_info.value)
+        assert "body is 9378 bytes" in message
+        assert "stored body is 9352 bytes" in message
+        assert "cannot increase" in message
+        assert isolated_manager.load_memory("core") == original
+
+    def test_oversized_core_shrink_is_accepted_above_hard_cap(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "core", "# Core " + "a" * 25 + "\n" + "x" * 9345)
+
+        result = isolated_manager.edit_memory("core", needle="# Core " + "a" * 25, repl="# Core")
+
+        assert "legacy ratchet: 9352 B remains above 6144 B hard cap" in result
+        _, body, _ = parse_frontmatter(isolated_manager.load_memory("core"))
+        assert body == "# Core\n" + "x" * 9345
+
     def test_metadata_only_edit_succeeds_on_over_cap_legacy_memory(self, isolated_manager: MemoryManager) -> None:
         body = "# Big\n" + "x" * 24994
         _write(isolated_manager, "legacy", body)

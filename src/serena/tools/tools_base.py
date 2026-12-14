@@ -16,6 +16,7 @@ from sensai.util.string import dict_string
 
 from serena.code_editor import EditedFileContext
 from serena.lsp.lsp_diagnostics import DiagnosticsContext
+from serena.lsp.shared_startup import SharedLspStartupState
 from serena.memories.memory_manager import MemoryManager
 from serena.project import Project
 from serena.prompt_factory import PromptFactory
@@ -298,6 +299,45 @@ class Tool(Component):
         """
         return {}
 
+    def _ensure_active_and_project_ready(self) -> None:
+        if not self.is_active():
+            raise ToolCallError(f"Tool '{self.get_name_from_cls()}' is not active. Active tools: {self.agent.get_active_tool_names()}")
+        if not isinstance(self, ToolMarkerDoesNotRequireActiveProject):
+            if self.agent.get_active_project() is None:
+                raise ToolCallError(
+                    "No active project. Ask the user to provide the project path or to select a project from this list of known projects: "
+                    + f"{self.agent.serena_config.project_names}"
+                )
+
+    def _ensure_in_task_ready(self) -> None:
+        self._ensure_active_and_project_ready()
+        shared_startup = getattr(self.agent, "shared_lsp_startup", None)
+        if shared_startup is not None:
+            diagnostics_enabled = isinstance(self, EditingToolWithDiagnostics) and self.ENABLE_DIAGNOSTICS
+            in_task_error = shared_startup.pre_enqueue_readiness_error(
+                self.get_name_from_cls(),
+                active_project=self.agent.get_active_project(),
+                diagnostics_enabled=diagnostics_enabled,
+                log_instructions_getter=self.agent.get_log_inspection_instructions,
+            )
+            if in_task_error is not None:
+                raise ToolCallError(in_task_error)
+
+    def _can_retry_terminated_ls(self) -> bool:
+        shared_startup = getattr(self.agent, "shared_lsp_startup", None)
+        return shared_startup is None or shared_startup.state == SharedLspStartupState.READY
+
+    def _save_language_server_caches_if_applicable(self) -> None:
+        shared_startup = getattr(self.agent, "shared_lsp_startup", None)
+        if shared_startup is not None and shared_startup.bypasses_cache_save_hook(self.get_name_from_cls()):
+            return
+        try:
+            ls_manager = self.agent.get_language_server_manager()
+            if ls_manager is not None:
+                ls_manager.save_all_caches()
+        except Exception as e:
+            log.error(f"Error saving language server cache: {e}")
+
     def apply_ex(self, log_call: bool = True, catch_exceptions: bool = True, mcp_ctx: Context | None = None, **kwargs) -> str:
         """
         Applies the tool with logging and exception handling, using the given keyword arguments.
@@ -324,21 +364,10 @@ class Tool(Component):
             apply_fn = self.get_apply_fn()
 
             try:
-                if not self.is_active():
-                    raise ToolCallError(
-                        f"Tool '{self.get_name_from_cls()}' is not active. Active tools: {self.agent.get_active_tool_names()}"
-                    )
+                self._ensure_in_task_ready()
 
                 if log_call:
                     self._log_tool_application(inspect.currentframe())
-
-                # check whether the tool requires an active project and language server
-                if not isinstance(self, ToolMarkerDoesNotRequireActiveProject):
-                    if self.agent.get_active_project() is None:
-                        raise ToolCallError(
-                            "No active project. Ask the user to provide the project path or to select a project from this list of known projects: "
-                            + f"{self.agent.serena_config.project_names}"
-                        )
 
                 # construct apply kwargs, adding session_id if the tool is session-aware
                 apply_kwargs = dict(kwargs)
@@ -347,7 +376,7 @@ class Tool(Component):
                 try:
                     result = apply_fn(**apply_kwargs)
                 except SolidLSPException as e:
-                    if e.is_language_server_terminated():
+                    if e.is_language_server_terminated() and self._can_retry_terminated_ls():
                         affected_language = e.get_affected_language()
                         if affected_language is not None:
                             log.error(
@@ -376,14 +405,28 @@ class Tool(Component):
             if log_call:
                 log.info(f"Result: {result}")
 
-            try:
-                ls_manager = self.agent.get_language_server_manager()
-                if ls_manager is not None:
-                    ls_manager.save_all_caches()
-            except Exception as e:
-                log.error(f"Error saving language server cache: {e}")
+            self._save_language_server_caches_if_applicable()
 
             return result
+
+        # gate lifecycle-dependent tools from a single state snapshot immediately before enqueueing onto TaskExecutor
+        shared_startup = getattr(self.agent, "shared_lsp_startup", None)
+        if shared_startup is not None:
+            diagnostics_enabled = isinstance(self, EditingToolWithDiagnostics) and self.ENABLE_DIAGNOSTICS
+            readiness_error = shared_startup.pre_enqueue_readiness_error(
+                self.get_name_from_cls(),
+                active_project=self.agent.get_active_project(),
+                diagnostics_enabled=diagnostics_enabled,
+                log_instructions_getter=self.agent.get_log_inspection_instructions,
+            )
+            if readiness_error is not None:
+                try:
+                    self._ensure_active_and_project_ready()
+                    raise ToolCallError(readiness_error)
+                except ToolCallError as e:
+                    if catch_exceptions:
+                        return e.get_error_message()
+                    raise
 
         # execute the tool in the agent's task executor, with timeout
         # (task timeout bounds task execution in the dispatcher once it runs, result timeout limits the time we wait)

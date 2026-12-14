@@ -3,7 +3,8 @@
 import logging
 import os.path
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -83,6 +84,8 @@ class LanguageServerManager:
         language_servers: dict[LanguageServerIdLike, SolidLanguageServer],
         language_server_factory: LanguageServerFactory,
         project: "Project",
+        *,
+        uses_shared_startup: bool = False,
     ) -> None:
         """
         :param language_servers: a mapping from language to language server; the servers are assumed to be already started.
@@ -90,9 +93,12 @@ class LanguageServerManager:
             All servers are assumed to serve the same project root.
         :param language_server_factory: factory for language server creation; if None, dynamic (re)creation of language servers
             is not supported
+        :param uses_shared_startup: whether this manager belongs to an opted-in shared LSP startup lifecycle
         """
         self._language_servers = language_servers
         self._language_server_factory = language_server_factory
+        self._project: "Project | None" = project
+        self._uses_shared_startup = uses_shared_startup
         self._file_change_notifier = LanguageServerFileChangeNotifier(project, self)
 
     @property
@@ -103,7 +109,11 @@ class LanguageServerManager:
 
     @staticmethod
     def from_languages(
-        languages: list[LanguageServerIdLike], factory: LanguageServerFactory, project: "Project"
+        languages: list[LanguageServerIdLike],
+        factory: LanguageServerFactory,
+        project: "Project",
+        *,
+        startup_process_scope: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> "LanguageServerManager":
         """
         Creates a manager with language servers for the given languages using the given factory.
@@ -112,19 +122,28 @@ class LanguageServerManager:
         :param languages: the languages for which to spawn language servers
         :param factory: the factory for language server creation
         :param project: the project for which the language servers are created
+        :param startup_process_scope: optional factory returning a per-thread context manager entered
+            around construction, per-language startup threads, and group cleanup
         :return: the instance
         """
+        scope_factory: Callable[[], AbstractContextManager[None]] = (
+            startup_process_scope if startup_process_scope is not None else nullcontext
+        )
 
         class StartLSThread(threading.Thread):
             def __init__(self, ls_id: LanguageServerIdLike):
-                super().__init__(target=self._start_language_server, name="StartLS:" + ls_id.get_key())
+                super().__init__(
+                    target=self._start_language_server,
+                    name="StartLS:" + ls_id.get_key(),
+                    daemon=startup_process_scope is not None,
+                )
                 self.ls_id = ls_id
                 self.language_server: SolidLanguageServer | None = None
                 self.exception: Exception | None = None
 
             def _start_language_server(self) -> None:
                 try:
-                    with LogTime(f"Language server startup (ls_id={self.ls_id.get_key()})"):
+                    with LogTime(f"Language server startup (ls_id={self.ls_id.get_key()})"), scope_factory():
                         self.language_server = factory.create_language_server(self.ls_id)
                         self.language_server.start()
                         if not self.language_server.is_running():
@@ -135,10 +154,11 @@ class LanguageServerManager:
 
         # start language servers in parallel threads
         threads = []
-        for language in languages:
-            thread = StartLSThread(language)
-            thread.start()
-            threads.append(thread)
+        with scope_factory():
+            for language in languages:
+                thread = StartLSThread(language)
+                thread.start()
+                threads.append(thread)
 
         # collect language servers and exceptions
         language_servers: dict[LanguageServerIdLike, SolidLanguageServer] = {}
@@ -159,12 +179,19 @@ class LanguageServerManager:
         # user's attention instead of silently continuing with a subset of the language servers and potentially
         # causing suboptimal agent behaviour.
         if exceptions:
-            for ls in language_servers.values():
-                ls.stop()
+            with scope_factory():
+                for ls in language_servers.values():
+                    ls.stop()
             failure_messages = "\n".join([f"{ls_id.get_key()}: {e}" for ls_id, e in exceptions.items()])
             raise LanguageServerManagerInitialisationError(f"Failed to start {len(exceptions)} language server(s):\n{failure_messages}")
 
-        return LanguageServerManager(language_servers, factory, project)
+        with scope_factory():
+            return LanguageServerManager(
+                language_servers,
+                factory,
+                project,
+                uses_shared_startup=startup_process_scope is not None,
+            )
 
     def _ensure_functional_ls(self, ls: SolidLanguageServer) -> SolidLanguageServer:
         if not ls.is_running():
@@ -191,6 +218,12 @@ class LanguageServerManager:
         return self._ensure_functional_ls(ls)
 
     def _create_and_start_language_server(self, ls_id: LanguageServerIdLike) -> SolidLanguageServer:
+        if self._project is not None:
+            self._project.ensure_can_spawn_language_server()
+            if self._project.uses_shared_lsp_startup():
+                ls_timeout = self._project.validate_real_lsp_tool_timeout()
+                if self._language_server_factory is not None:
+                    self._language_server_factory.ls_timeout = ls_timeout
         if self._language_server_factory is None:
             raise ValueError(f"No language server factory available to create language server for {ls_id}")
         language_server = self._language_server_factory.create_language_server(ls_id)
@@ -259,7 +292,11 @@ class LanguageServerManager:
         :param save_cache: whether to save the cache before stopping
         :param timeout: timeout for shutdown of each language server
         """
-        for ls in self.iter_language_servers():
+        use_no_restart_iteration = self._uses_shared_startup or (self._project is not None and self._project.uses_shared_lsp_startup())
+        servers: Iterable[SolidLanguageServer] = (
+            list(self._language_servers.values()) if use_no_restart_iteration else self.iter_language_servers()
+        )
+        for ls in servers:
             self._stop_language_server(ls, save_cache=save_cache, timeout=timeout)
 
     def save_all_caches(self) -> None:
@@ -390,9 +427,7 @@ class LanguageServerFileChangeNotifier:
         ]
         params: DidChangeWatchedFilesParams = {"changes": changes}
         created_paths = [rel_path for rel_path, change_type in events if change_type == FileChangeType.Created]
-        has_changed_or_deleted = any(
-            change_type in (FileChangeType.Changed, FileChangeType.Deleted) for _, change_type in events
-        )
+        has_changed_or_deleted = any(change_type in (FileChangeType.Changed, FileChangeType.Deleted) for _, change_type in events)
 
         for ls in self._language_server_manager.iter_language_servers():
             # send the didChangeWatchedFiles notification to the language server
