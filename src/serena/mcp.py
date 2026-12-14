@@ -253,14 +253,13 @@ class SerenaMCPFactory:
                     if len(node[key]) == 2:
                         types = [sub.get("type") for sub in node[key]]
                         if "null" in types:
-                            non_null_type = next(t for t in types if t != "null")
-                            if isinstance(non_null_type, str):
-                                if non_null_type == "integer":
-                                    node["type"] = "number"
-                                    node.setdefault("multipleOf", 1)
-                                else:
-                                    node["type"] = non_null_type
+                            non_null_sub = next((sub for sub in node[key] if sub.get("type") != "null"), None)
+                            if isinstance(non_null_sub, dict) and isinstance(non_null_sub.get("type"), str):
+                                cleaned_sub = walk(non_null_sub)
                                 node.pop(key, None)
+                                for k, v in cleaned_sub.items():
+                                    if k not in node:
+                                        node[k] = v
                                 continue
                     simplified = []
                     changed = False

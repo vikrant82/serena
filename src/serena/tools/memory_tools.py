@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from serena.tools import Tool, ToolMarkerCanEdit
 
 if TYPE_CHECKING:
     from serena.repl.api.mem_api import MemoryApi
+
+
+class MemoryEditSpec(TypedDict, total=False):
+    needle: str
+    repl: str
+    mode: Literal["literal", "regex", "section", "append"]
+    allow_multiple_occurrences: bool
 
 
 class MemoryApiMixin:
@@ -22,24 +29,26 @@ class MemoryApiMixin:
 
 
 class WriteMemoryTool(Tool, ToolMarkerCanEdit, MemoryApiMixin):
-    """
-    Write some information (utf-8-encoded) about this project that can be useful for future tasks to a memory in md format.
-    The memory name should be meaningful.
-    """
+    """Writes a UTF-8 Markdown memory."""
 
-    def apply(self, memory_name: str, content: str, max_chars: int = -1) -> str:
+    def apply(
+        self,
+        memory_name: str,
+        content: str,
+        max_chars: int = -1,
+        tags: list[str] | None = None,
+        description: str | None = None,
+    ) -> str:
         """
-        Write information about this project that can be useful for future tasks in md format.
-        The name should be meaningful and can include "/" to organize into topics.
-        If explicitly instructed, use the "global/" prefix for writing a memory that is shared across projects.
-        References to other memories should be inside backticks and prefixed with mem:,
-        e.g., `mem:auth`.
+        Write a Markdown memory.
 
-        :param memory_name: memory name
-        :param content: memory content, utf8-encoded
-        :param max_chars: see other tools
+        :param memory_name: memory path (e.g. topic/name)
+        :param content: UTF-8 Markdown content
+        :param max_chars: optional char ceiling (-1 for default)
+        :param tags: optional normalized tags
+        :param description: optional summary (<=120 chars)
         """
-        return self._api().write_memory(memory_name, content, max_chars)
+        return self._api().write_memory(memory_name, content, max_chars, tags, description)
 
 
 class ReadMemoryTool(Tool, MemoryApiMixin):
@@ -47,11 +56,9 @@ class ReadMemoryTool(Tool, MemoryApiMixin):
     Reads the content of a memory file.
     """
 
-    def apply(self, memory_name: str) -> str:
-        """
-        Use to read a memory that is likely to be relevant to the current task, inferring relevance e.g. from the name.
-        """
-        return self._api().read_memory(memory_name)
+    def apply(self, memory_name: str, section: str = "") -> str:
+        """Reads a memory, optionally selecting a heading, line range, outline, or full content."""
+        return self._api().read_memory(memory_name, section)
 
 
 class ListMemoriesTool(Tool, MemoryApiMixin):
@@ -59,64 +66,60 @@ class ListMemoriesTool(Tool, MemoryApiMixin):
     Lists available memories.
     """
 
-    def apply(self, topic: str = "") -> str:
-        """
-        Lists available memories, optionally filtered by topic.
-        """
-        return self._api().list_memories(topic).represent()
+    def apply(
+        self,
+        topic: str = "",
+        query: str = "",
+        include_headings: bool = False,
+        sort_by: Literal["auto", "updated", "name", "size"] = "auto",
+        limit: int = 30,
+    ) -> str:
+        """Lists available memories with optional query, sorting, headings, and a limit."""
+        return self._api().list_memories(topic, query, include_headings, sort_by, limit).represent()
 
 
 class DeleteMemoryTool(Tool, ToolMarkerCanEdit, MemoryApiMixin):
-    """
-    Delete a memory file.
-    """
+    """Deletes a memory file."""
 
     def apply(self, memory_name: str) -> str:
-        """
-        Delete a memory, only call if instructed explicitly or permission was granted by the user.
-        """
+        """Delete a memory when explicitly instructed."""
         return self._api().delete_memory(memory_name)
 
 
 class RenameMemoryTool(Tool, ToolMarkerCanEdit, MemoryApiMixin):
-    """
-    Renames or moves a memory, updating references that are marked with the `mem:` prefix.
-    """
+    """Renames or moves a memory and updates `mem:` links."""
 
     def apply(self, old_name: str, new_name: str) -> str:
-        """
-        Rename or move a memory, use "/" in the name to organize into topics.
-        The "global" topic should only be used if explicitly instructed.
-        References to other memories that are marked with the `mem:` prefix will be updated accordingly.
-        References in read-only memories are not affected.
-        """
+        """Rename or move a memory, cascading hub leaves and updating `mem:` links."""
         return self._api().rename_memory(old_name, new_name)
 
 
 class EditMemoryTool(Tool, ToolMarkerCanEdit, MemoryApiMixin):
-    """
-    Replaces content matching a regular expression in a memory.
-    """
+    """Edits a memory's content and/or metadata."""
 
     def apply(
         self,
         memory_name: str,
-        needle: str,
-        repl: str,
-        mode: Literal["literal", "regex"],
+        needle: str = "",
+        repl: str = "",
+        mode: Literal["literal", "regex", "section", "append"] = "literal",
         allow_multiple_occurrences: bool = False,
+        edits: list[MemoryEditSpec] | None = None,
+        tags: list[str] | None = None,
+        description: str | None = None,
     ) -> str:
-        r"""
-        Replace content matching a regular expression in a memory.
-
-        :param memory_name: the name of the memory
-        :param needle: the string or regex pattern to search for. In regex mode, be careful to not replace too much!
-            If `mode` is "literal", this string will be matched exactly.
-            If `mode` is "regex", this string will be treated as a regular expression (syntax of Python's `re` module,
-            with the MULTILINE and DOTALL flags enabled).
-        :param repl: the replacement string (verbatim).
-        :param mode: either "literal" or "regex", specifying how the `needle` parameter is to be interpreted.
-        :param allow_multiple_occurrences: whether to allow matching and replacing multiple occurrences.
-            If false and multiple occurrences are found, an error will be returned.
         """
-        return self._api().edit_memory(memory_name, needle, repl, mode, allow_multiple_occurrences)
+        Edit a memory via single needle/repl, atomic multi-hunk edits list, and/or metadata update.
+
+        :param memory_name: memory name
+        :param needle: literal text, regex, or section heading ("" for EOF append or metadata-only)
+        :param repl: replacement or appended text (verbatim)
+        :param mode: "literal", "regex", "section", or "append"
+        :param allow_multiple_occurrences: allow multiple literal/regex matches
+        :param edits: optional atomic list of {needle, repl, mode?, allow_multiple_occurrences?}
+        :param tags: replace list, [], or ["+add", "-drop"]
+        :param description: short summary (<=120 chars)
+        """
+        return self._api().edit_memory(
+            memory_name, needle, repl, mode, allow_multiple_occurrences, tags, description, cast(list[dict[str, object]] | None, edits)
+        )

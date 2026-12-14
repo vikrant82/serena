@@ -1412,7 +1412,13 @@ class MemoryCommands(AutoRegisteringGroup):
             "memory name). Only meaningful together with --include-unmarked; ignored otherwise."
         ),
     )
-    def check(project: str, include_unmarked: bool, fuzzy_matching: bool) -> None:
+    @click.option(
+        "--include-archived",
+        is_flag=True,
+        default=False,
+        help="Also scan archived memories under _archive/ for stale or unmarked references.",
+    )
+    def check(project: str, include_unmarked: bool, fuzzy_matching: bool, include_archived: bool) -> None:
         if fuzzy_matching and not include_unmarked:
             click.echo(
                 "Warning: --fuzzy-matching has no effect without --include-unmarked; ignoring it.",
@@ -1422,6 +1428,7 @@ class MemoryCommands(AutoRegisteringGroup):
         report = manager.validate_referential_integrity(
             include_unmarked=include_unmarked,
             include_fuzzy_matching=fuzzy_matching,
+            include_archived=include_archived,
         )
         click.echo(report.format())
 

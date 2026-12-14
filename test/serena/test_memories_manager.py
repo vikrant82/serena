@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from serena.memories.memory_metadata import parse_frontmatter
 from serena.memories.memory_reference_analysis import (
     HIGH_CONFIDENCE_NAME_LENGTH,
     MAX_STALE_REFERENCE_CANDIDATES,
@@ -869,7 +870,7 @@ class TestRenameMemorySparesReadOnlyMemories:
         message, n_updated = manager.rename_memory_and_propagate_references("auth/login", "auth/signin", is_tool_context=True)
 
         assert "auth/signin" in message
-        assert manager.load_memory("auth/signin") == "# login notes"
+        assert parse_frontmatter(manager.load_memory("auth/signin"))[1] == "# login notes"
         assert manager.load_memory("docs") == "first `mem:auth/signin`, then `mem:auth/signin`"
         assert manager.load_memory("frozen/notes") == "see `mem:auth/login`"
         assert n_updated == 2
@@ -882,3 +883,454 @@ class TestRenameMemorySparesReadOnlyMemories:
         assert manager.load_memory("frozen/notes") == "see `mem:auth/signin`"
         assert manager.load_memory("docs") == "first `mem:auth/signin`, then `mem:auth/signin`"
         assert n_updated == 3
+
+
+@pytest.fixture
+def isolated_manager(tmp_path, monkeypatch) -> MemoryManager:
+    manager = MemoryManager(serena_data_folder=tmp_path / ".serena")
+    global_dir = tmp_path / "global"
+    global_dir.mkdir()
+    monkeypatch.setattr(manager, "_global_memory_dir", global_dir)
+    return manager
+
+
+class TestMemoryV2ReadsAndQueries:
+    def test_topic_discovers_hub_and_collapses_only_browse(self, isolated_manager: MemoryManager) -> None:
+        manager = isolated_manager
+        _write(manager, "core", "# Core\n`mem:knowledge/hub`")
+        _write(manager, "knowledge/hub", "# Hub\n`mem:knowledge/hub/leaf`")
+        _write(manager, "knowledge/hub/leaf", "# Leaf")
+        _write(manager, "knowledge/other", "# Other")
+
+        root = manager.query_memories(sort_by="name")
+        assert "knowledge/hub |" in root.rendered
+        assert "knowledge/other ⚠orphan |" in root.rendered
+        assert "+1 leaves" in root.rendered
+        assert "knowledge/hub/leaf |" not in root.rendered
+        assert manager.query_memories(topic="knowledge/hub").memories == ["knowledge/hub", "knowledge/hub/leaf"]
+
+        browse = manager.query_memories()
+        assert browse.rendered.splitlines()[0].startswith("core |")
+
+    def test_archive_is_hidden_by_default_and_exposed_by_topic_or_query(self, isolated_manager: MemoryManager) -> None:
+        manager = isolated_manager
+        _write(manager, "active", "# Active")
+        _write(manager, "_archive/old", "# Old")
+        assert "_archive/old" not in manager.query_memories().rendered
+        assert manager.query_memories(topic="_archive").memories == ["_archive/old"]
+        assert manager.query_memories(query="is:archived").memories == ["_archive/old"]
+
+    @pytest.mark.parametrize("size", [8192, 8193])
+    def test_default_read_has_exact_8192_byte_ceiling(self, isolated_manager: MemoryManager, size: int) -> None:
+        raw = "x" * size
+        isolated_manager.get_memory_file_path("boundary").write_text(raw, encoding="utf-8")
+        result = isolated_manager.read_memory("boundary")
+        assert result == raw if size == 8192 else result.startswith('<memory-outline source="serena"')
+        assert isolated_manager.load_memory("boundary") == raw
+
+    def test_read_full_outline_line_and_fenced_heading_sections(self, isolated_manager: MemoryManager) -> None:
+        raw = "# Memory\n\n## Open Loops\nfirst\n```bash\n# shell comment\n```\n## Next\nlast"
+        _write(isolated_manager, "sample", raw)
+        assert isolated_manager.read_memory("sample", "full") == raw
+        assert isolated_manager.read_memory("sample", "L3-L4") == "[L3-L4 of 9]\n## Open Loops\nfirst\n"
+        assert isolated_manager.read_memory("sample", "Open Loops") == (
+            "[L3-L7 of 9]\n## Open Loops\nfirst\n```bash\n# shell comment\n```\n"
+        )
+        outline = isolated_manager.read_memory("sample", "outline")
+        assert "[L3-L7" in outline and "shell comment" not in outline
+
+
+class TestMemoryV2EditsAndCaps:
+    def test_section_and_append_preserve_crlf_and_newline_boundaries(self, isolated_manager: MemoryManager) -> None:
+        raw = "# Top\r\n\r\n## First\r\nold\r\n\r\n## Next\r\nvalue"
+        _write(isolated_manager, "crlf", raw)
+        result = isolated_manager.edit_memory(
+            "crlf", needle="First", repl="new", mode="section", allow_multiple_occurrences=False, is_tool_context=True
+        )
+        assert "edited" in result or "written" in result
+        current = isolated_manager.load_memory("crlf")
+        assert "## First\r\nnew\r\n\r\n## Next\r\nvalue" in current
+
+        isolated_manager.edit_memory(
+            "crlf", needle="Next", repl="tail", mode="append", allow_multiple_occurrences=False, is_tool_context=True
+        )
+        assert isolated_manager.load_memory("crlf").endswith("value\r\ntail\r\n")
+
+    def test_metadata_only_edit_updates_tags_without_changing_body(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "meta", "# Body\nkept")
+        isolated_manager.edit_memory(
+            "meta", needle="", repl="", mode="literal", allow_multiple_occurrences=False, is_tool_context=True, tags=["dcp"]
+        )
+        raw = isolated_manager.load_memory("meta")
+        assert "tags: [dcp]" in raw
+        assert raw.endswith("# Body\nkept")
+
+    @pytest.mark.parametrize(("name", "cap"), [("core", 6144), ("hub", 12288), ("leaf", 20480)])
+    def test_exact_write_caps_and_one_byte_over(self, isolated_manager: MemoryManager, name: str, cap: int) -> None:
+        if name == "hub":
+            _write(isolated_manager, "hub/leaf", "# Leaf")
+        isolated_manager.save_memory(name, "x" * cap, is_tool_context=True, tags=["cap"], description="Exact body cap")
+        _, body, _ = parse_frontmatter(isolated_manager.load_memory(name))
+        assert len(body.encode("utf-8")) == cap
+        with pytest.raises(ValueError, match="hard cap"):
+            isolated_manager.save_memory(name, "x" * (cap + 1), is_tool_context=True)
+
+    def test_legacy_ratchet_accepts_shrink_and_rejects_growth_with_actionable_outline(self, isolated_manager: MemoryManager) -> None:
+        raw = "# Big\n" + "x" * 24994
+        _write(isolated_manager, "legacy", raw)
+        assert "legacy ratchet" in isolated_manager.save_memory("legacy", "# Big\n" + "x" * 24900, is_tool_context=True)
+        with pytest.raises(ValueError, match=r"(?s)hard cap.*Suggested leaves"):
+            isolated_manager.save_memory("legacy", "# Big\n" + "x" * 25100, is_tool_context=True)
+
+    def test_legacy_ratchet_clears_warning_when_shrunk_below_hard_cap(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "legacy", "# Big\n" + "x" * 24994)
+        res = isolated_manager.save_memory("legacy", "# Small\nnow tiny", is_tool_context=True)
+        assert "legacy ratchet" not in res
+        assert "soft cap" not in res
+
+    def test_metadata_only_edit_succeeds_on_over_cap_legacy_memory(self, isolated_manager: MemoryManager) -> None:
+        body = "# Big\n" + "x" * 24994
+        _write(isolated_manager, "legacy", body)
+        res = isolated_manager.edit_memory("legacy", is_tool_context=True, tags=["legacy"], description="Still oversized")
+        assert "legacy ratchet" in res
+        fm, saved_body, _ = parse_frontmatter(isolated_manager.load_memory("legacy"))
+        assert fm.tags == ("legacy",)
+        assert fm.description == "Still oversized"
+        assert saved_body == body
+
+    def test_list_memories_flags_over_cap_and_filters_is_over_cap(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "core", "# Core\n`mem:big`\n`mem:ok`")
+        _write(isolated_manager, "big", "x" * 21000)
+        _write(isolated_manager, "ok", "small")
+        _write(isolated_manager, "_archive/old-big", "x" * 21000)
+        browse = isolated_manager.query_memories()
+        assert "big ⚠over-cap |" in browse.rendered
+        assert "ok |" in browse.rendered and "ok ⚠over-cap" not in browse.rendered
+        assert isolated_manager.query_memories(query="is:over-cap").memories == ["big"]
+
+    def test_multi_hunk_edits_apply_atomically_across_modes(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "doc", "# Doc\n\n## Alpha\nold a\n\n## Beta\nold b\n")
+        isolated_manager.edit_memory(
+            "doc",
+            is_tool_context=True,
+            edits=[
+                {"needle": "Alpha", "repl": "new a", "mode": "section"},
+                {"needle": "old b", "repl": "new b", "mode": "literal"},
+                {"needle": "Beta", "repl": "extra b", "mode": "append"},
+            ],
+            tags=["multi"],
+            description="Updated atomically",
+        )
+        raw = isolated_manager.load_memory("doc")
+        fm, body, _ = parse_frontmatter(raw)
+        assert fm.tags == ("multi",)
+        assert fm.description == "Updated atomically"
+        assert "## Alpha\nnew a\n\n## Beta\nnew b\nextra b\n" in body
+
+    def test_multi_hunk_edits_do_not_partially_write_on_error(self, isolated_manager: MemoryManager) -> None:
+        original = "# Doc\n\n## Alpha\nold a\n"
+        _write(isolated_manager, "doc", original)
+        with pytest.raises(ValueError):
+            isolated_manager.edit_memory(
+                "doc",
+                is_tool_context=True,
+                edits=[
+                    {"needle": "old a", "repl": "changed a", "mode": "literal"},
+                    {"needle": "Missing Section", "repl": "boom", "mode": "section"},
+                ],
+            )
+        assert isolated_manager.load_memory("doc") == original
+
+    def test_edit_memory_rejects_mixing_needle_and_edits(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "doc", "# Doc\nhello")
+        with pytest.raises(ValueError, match="not both"):
+            isolated_manager.edit_memory(
+                "doc",
+                needle="hello",
+                repl="world",
+                edits=[{"needle": "hello", "repl": "world"}],
+                is_tool_context=True,
+            )
+
+    @pytest.mark.parametrize(
+        ("bad_edits", "pattern"),
+        [
+            ([{"needle": "Alpha", "replacement": "new", "mode": "section"}], "unknown key"),
+            ([{"needle": "Alpha", "mode": "section"}], "missing required 'repl'"),
+            ([{"repl": "new", "mode": "literal"}], "missing required 'needle'"),
+        ],
+    )
+    def test_multi_hunk_edits_reject_malformed_items_without_modifying_file(
+        self, isolated_manager: MemoryManager, bad_edits: list[dict[str, object]], pattern: str
+    ) -> None:
+        original = "# Doc\n\n## Alpha\nkeep me\n"
+        _write(isolated_manager, "doc", original)
+        with pytest.raises(ValueError, match=pattern):
+            isolated_manager.edit_memory("doc", edits=bad_edits, is_tool_context=True)
+        assert isolated_manager.load_memory("doc") == original
+
+    def test_global_core_and_memory_maintenance_are_not_orphans(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "global/core", "# Global Core")
+        _write(isolated_manager, "global/memory_maintenance", "# Maint")
+        _write(isolated_manager, "global/orphan", "# Orphan")
+        assert isolated_manager.query_memories(query="is:orphan").memories == ["global/orphan"]
+        assert isolated_manager.query_memories(query="is:ORPHAN").memories == ["global/orphan"]
+
+
+class TestMemoryV2RenameAndReferences:
+    def test_cascading_rename_preserves_referrer_mtime_and_updated(self, isolated_manager: MemoryManager) -> None:
+        manager = isolated_manager
+        manager.save_memory("knowledge/hub", "# Hub\n`mem:knowledge/hub/leaf`", is_tool_context=True)
+        manager.save_memory("knowledge/hub/leaf", "# Leaf", is_tool_context=True)
+        manager.save_memory(
+            "docs",
+            "---\ndescription: docs\nupdated: 2020-01-01 00:00\n---\nSee `mem:knowledge/hub` and `mem:knowledge/hub/leaf`",
+            is_tool_context=True,
+        )
+        path = manager.get_memory_file_path("docs")
+        os.utime(path, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+        before = path.read_text(encoding="utf-8")
+        before_stat = path.stat()
+
+        msg, updates = manager.rename_memory_and_propagate_references("knowledge/hub", "knowledge/v2", is_tool_context=True)
+        assert updates == 3
+        assert msg == "Memory renamed from knowledge/hub to knowledge/v2 (updated 3 refs)."
+
+        assert manager.load_memory("knowledge/v2").startswith("---\n")
+        assert manager.load_memory("knowledge/v2/leaf").startswith("---\n")
+        current = manager.load_memory("docs")
+        assert "mem:knowledge/v2" in current and "mem:knowledge/v2/leaf" in current
+        assert current.split("\n---\n", 1)[0] == before.split("\n---\n", 1)[0]
+        assert path.stat().st_mtime_ns == before_stat.st_mtime_ns
+
+    def test_leaf_collision_rolls_back_without_moving_any_file(self, isolated_manager: MemoryManager) -> None:
+        manager = isolated_manager
+        _write(manager, "knowledge/hub", "# Hub")
+        _write(manager, "knowledge/hub/leaf", "source")
+        _write(manager, "knowledge/target/leaf", "collision")
+        with pytest.raises(FileExistsError, match="collision"):
+            manager.rename_memory_and_propagate_references("knowledge/hub", "knowledge/target", is_tool_context=True)
+        assert manager.load_memory("knowledge/hub") == "# Hub"
+        assert manager.load_memory("knowledge/hub/leaf") == "source"
+        assert manager.load_memory("knowledge/target/leaf") == "collision"
+
+    def test_delete_refuses_non_empty_hub(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "knowledge/hub", "# Hub")
+        _write(isolated_manager, "knowledge/hub/leaf", "# Leaf")
+        with pytest.raises(ValueError, match="child leaves"):
+            isolated_manager.delete_memory("knowledge/hub", is_tool_context=True)
+
+    def test_analyzer_ignores_frontmatter_and_prefix_refs_and_detects_unlinked_leaf(self, isolated_manager: MemoryManager) -> None:
+        manager = isolated_manager
+        _write(manager, "knowledge/name", "# Name")
+        _write(manager, "knowledge/hub", "# Hub")
+        _write(manager, "knowledge/hub/leaf", "# Leaf")
+        raw = "---\ndescription: knowledge/name\n---\n`mem:handoff/peer-`\n"
+        _write(manager, "docs", raw)
+        report = manager.validate_referential_integrity()
+        assert all(f.source_memory != "docs" for f in report.high_confidence_unmarked_memories)
+        assert report.stale_references == []
+        assert ("knowledge/hub", "knowledge/hub/leaf") in report.unlinked_hub_leaves
+        fixed = manager.auto_prefix_bare_references()
+        assert fixed.total_replacements == 0
+        assert manager.load_memory("docs") == raw
+
+    def test_validate_referential_integrity_skips_archived_by_default(self, isolated_manager: MemoryManager) -> None:
+        manager = isolated_manager
+        _write(manager, "knowledge/topic", "# Topic")
+        _write(manager, "_archive/old", "Mentions knowledge/topic without prefix")
+        _write(manager, "active", "Historical pointer `mem:_archive/old`")
+
+        default_report = manager.validate_referential_integrity(include_unmarked=True)
+        assert default_report.stale_references == []
+        assert default_report.high_confidence_unmarked_memories == []
+
+        full_report = manager.validate_referential_integrity(include_unmarked=True, include_archived=True)
+        assert any(
+            w.source_memory == "_archive/old" and w.suspected_name == "knowledge/topic"
+            for w in full_report.high_confidence_unmarked_memories
+        )
+
+
+class TestMemoryJointReviewRegressions:
+    def test_tool_save_explicit_empty_frontmatter_clears_existing_values(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "meta", "---\ndescription: old\ntags: [old]\n---\nbody")
+        isolated_manager.save_memory("meta", "---\ndescription:\ntags: []\n---\nnew body", is_tool_context=True)
+        raw = isolated_manager.load_memory("meta")
+        fm, body, _ = parse_frontmatter(raw)
+        assert fm.description == "" and fm.tags == ()
+        assert body == "new body"
+        assert raw.startswith("---\nupdated:")
+
+    def test_ignored_children_do_not_affect_outline_caps_delete_or_rename(self, tmp_path, monkeypatch) -> None:
+        manager = MemoryManager(serena_data_folder=tmp_path / ".serena", ignored_memory_patterns=[r"hub/private"])
+        global_dir = tmp_path / "global"
+        global_dir.mkdir()
+        monkeypatch.setattr(manager, "_global_memory_dir", global_dir)
+        _write(manager, "hub", "# Hub")
+        child_dir = manager.get_memory_file_path("hub").with_suffix("")
+        child_dir.mkdir()
+        (child_dir / "private.md").write_text("secret", encoding="utf-8")
+        (child_dir / "asset.txt").write_text("keep", encoding="utf-8")
+
+        assert "mem:hub/private" not in manager.read_memory("hub", "outline")
+        assert "written" in manager.save_memory("hub", "# Hub\n" + ("x" * 13_500), is_tool_context=True)
+        assert "deleted" in manager.delete_memory("hub", is_tool_context=True)
+        _write(manager, "hub", "# Hub again")
+        manager.rename_memory_and_propagate_references("hub", "moved", is_tool_context=True)
+        assert parse_frontmatter(manager.load_memory("moved"))[1] == "# Hub again"
+        assert (manager.get_memory_file_path("hub").with_suffix("") / "private.md").read_text() == "secret"
+        assert (manager.get_memory_file_path("hub").with_suffix("") / "asset.txt").read_text() == "keep"
+
+    def test_rename_preflights_leaf_permissions_and_ignored_destinations_atomically(self, tmp_path, monkeypatch) -> None:
+        manager = MemoryManager(
+            serena_data_folder=tmp_path / ".serena",
+            read_only_memory_patterns=[r"moved/locked", r"src_ro/locked"],
+            ignored_memory_patterns=[r"target/private"],
+        )
+        global_dir = tmp_path / "global"
+        global_dir.mkdir()
+        monkeypatch.setattr(manager, "_global_memory_dir", global_dir)
+        _write(manager, "source", "# Hub")
+        _write(manager, "source/locked", "locked")
+        with pytest.raises(PermissionError):
+            manager.rename_memory_and_propagate_references("source", "moved", is_tool_context=True)
+        assert manager.load_memory("source") == "# Hub"
+        assert manager.load_memory("source/locked") == "locked"
+        assert not (tmp_path / ".serena" / "memories" / "moved.md").exists()
+
+        _write(manager, "src_ro", "# Hub RO")
+        _write(manager, "src_ro/locked", "locked src")
+        with pytest.raises(PermissionError):
+            manager.rename_memory_and_propagate_references("src_ro", "dest_ok", is_tool_context=True)
+        assert manager.load_memory("src_ro") == "# Hub RO"
+        assert not (tmp_path / ".serena" / "memories" / "dest_ok.md").exists()
+
+        _write(manager, "other", "# Hub")
+        _write(manager, "other/private", "private")
+        with pytest.raises(ValueError, match="ignored"):
+            manager.rename_memory_and_propagate_references("other", "target", is_tool_context=True)
+        assert manager.load_memory("other") == "# Hub"
+        assert manager.load_memory("other/private") == "private"
+
+    def test_rename_rejects_regular_file_destination_ancestor_without_partial_move(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "source", "# Hub")
+        _write(isolated_manager, "source/leaf", "leaf")
+        assert isolated_manager._project_memory_dir is not None
+        (isolated_manager._project_memory_dir / "blocked").write_text("file", encoding="utf-8")
+        with pytest.raises(ValueError, match="regular-file ancestor"):
+            isolated_manager.rename_memory_and_propagate_references("source", "blocked/target", is_tool_context=True)
+        assert isolated_manager.load_memory("source") == "# Hub"
+        assert isolated_manager.load_memory("source/leaf") == "leaf"
+
+    def test_rename_rewrites_internal_links_and_refreshes_only_moved_updated_timestamp(self, isolated_manager: MemoryManager) -> None:
+        _write(
+            isolated_manager,
+            "hub",
+            "---\ndescription: hub\nupdated: 2020-01-01 00:00\n---\n# Hub\nmem:hub\nmem:hub/leaf",
+        )
+        _write(
+            isolated_manager,
+            "hub/leaf",
+            "---\nupdated: 2020-01-01 00:00\n---\nBack mem:hub",
+        )
+        moved_hub_before = isolated_manager.load_memory("hub")
+
+        _, count = isolated_manager.rename_memory_and_propagate_references("hub", "moved", is_tool_context=True)
+
+        moved = isolated_manager.load_memory("moved")
+        moved_leaf = isolated_manager.load_memory("moved/leaf")
+        assert "mem:moved" in moved and "mem:moved/leaf" in moved
+        assert "Back mem:moved" in moved_leaf
+        assert "2020-01-01 00:00" not in moved
+        assert "2020-01-01 00:00" not in moved_leaf
+        assert count >= 3
+        assert moved_hub_before.startswith("---")
+
+    def test_query_topic_uses_full_graph_flags_and_normalizes_trailing_slash(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "outside", "mem:topic/hub/leaf")
+        _write(isolated_manager, "core", "mem:topic/hub/leaf")
+        _write(isolated_manager, "topic/hub", "# Hub")
+        _write(isolated_manager, "topic/hub/leaf", "# Leaf")
+        result = isolated_manager.query_memories(topic="topic/", query="name:leaf")
+        assert result.memories == ["topic/hub/leaf"]
+        assert "←2" in result.rendered
+        orphan = isolated_manager.query_memories(topic="topic/", query="is:orphan")
+        assert orphan.memories == ["topic/hub"]
+
+    def test_browse_collapses_multi_level_leaf_and_expands_on_exact_hub_topic(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "foo", "# Foo")
+        _write(isolated_manager, "foo/sub/x", "# X")
+        result = isolated_manager.query_memories(sort_by="name")
+        assert result.memories == ["foo"]
+        assert "+1 leaves" in result.rendered
+        expanded = isolated_manager.query_memories(topic="foo", sort_by="name")
+        assert expanded.memories == ["foo", "foo/sub/x"]
+
+    def test_rename_rejects_dangling_symlink_target_and_ancestor_without_partial_move(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "foo", "# Hub")
+        _write(isolated_manager, "foo/sub/leaf", "# Leaf")
+        assert isolated_manager._project_memory_dir is not None
+        mem_dir = isolated_manager._project_memory_dir
+        (mem_dir / "dangling.md").symlink_to(mem_dir / "missing-target.md")
+        with pytest.raises(FileExistsError):
+            isolated_manager.rename_memory_and_propagate_references("foo", "dangling", is_tool_context=True)
+        assert isolated_manager.load_memory("foo") == "# Hub"
+
+        (mem_dir / "bar").mkdir()
+        (mem_dir / "bar" / "sub").symlink_to(mem_dir / "missing-dir")
+        with pytest.raises(ValueError, match="broken symlink"):
+            isolated_manager.rename_memory_and_propagate_references("foo", "bar", is_tool_context=True)
+        assert isolated_manager.load_memory("foo") == "# Hub"
+        assert isolated_manager.load_memory("foo/sub/leaf") == "# Leaf"
+
+    def test_warm_query_cache_detects_same_size_mtime_restored_edit_and_scoped_stale_and_sibling_links(
+        self, isolated_manager: MemoryManager
+    ) -> None:
+        import os
+
+        _write(isolated_manager, "note", "red")
+        assert isolated_manager.query_memories(query="red").memories == ["note"]
+        path = isolated_manager.get_memory_file_path("note")
+        before = path.stat()
+        path.write_text("tan", encoding="utf-8")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert isolated_manager.query_memories(query="red").memories == []
+        assert isolated_manager.query_memories(query="tan").memories == ["note"]
+
+        _write(isolated_manager, "core", "mem:handoff/old")
+        _write(isolated_manager, "handoff/old", "---\nupdated: 2020-01-01 00:00\n---\n# Old")
+        scoped = isolated_manager.query_memories(topic="handoff")
+        assert "⚠stale" in scoped.rendered and "⚠orphan" not in scoped.rendered
+
+        _write(isolated_manager, "pkg", "# Pkg\nmem:pkg/leaflong")
+        _write(isolated_manager, "pkg/leaf", "# Short")
+        _write(isolated_manager, "pkg/leaflong", "# Long")
+        report = isolated_manager.validate_referential_integrity(include_unmarked=False)
+        assert ("pkg", "pkg/leaf") in report.unlinked_hub_leaves
+        assert ("pkg", "pkg/leaflong") not in report.unlinked_hub_leaves
+
+    def test_append_to_eof_normalizes_replacement_newlines_and_section_keeps_heading_boundary(
+        self, isolated_manager: MemoryManager
+    ) -> None:
+        _write(isolated_manager, "crlf", "# Top\r\n## Section")
+        isolated_manager.edit_memory(
+            "crlf", needle="Section", repl="one\ntwo", mode="section", allow_multiple_occurrences=False, is_tool_context=True
+        )
+        assert parse_frontmatter(isolated_manager.load_memory("crlf"))[1] == "# Top\r\n## Section\r\none\r\ntwo\r\n"
+
+        _write(isolated_manager, "eof", "body")
+        isolated_manager.edit_memory(
+            "eof", needle="", repl="one\r\ntwo", mode="append", allow_multiple_occurrences=False, is_tool_context=True
+        )
+        assert parse_frontmatter(isolated_manager.load_memory("eof"))[1] == "body\n\none\ntwo\n"
+
+    def test_wildcard_reference_is_not_exact_link_for_integrity_or_hub_warnings(self, isolated_manager: MemoryManager) -> None:
+        _write(isolated_manager, "hub", "# Hub\nmem:hub/leaf*")
+        _write(isolated_manager, "hub/leaf", "# Leaf")
+        _write(isolated_manager, "docs", "mem:hub/leaf*")
+        report = isolated_manager.validate_referential_integrity(include_unmarked=False)
+        assert report.stale_references == []
+        assert ("hub", "hub/leaf") in report.unlinked_hub_leaves
+        warning = isolated_manager.save_memory("hub", "# Hub\nmem:hub/leaf*", is_tool_context=True)
+        assert "hub leaf unlinked: mem:hub/leaf" in warning

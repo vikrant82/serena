@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 
 from sensai.util.string import TextBuilder
 
+from .memory_metadata import parse_frontmatter
+
 if TYPE_CHECKING:
     from .memory_manager import MemoryManager
 
@@ -201,9 +203,11 @@ def iter_referenced_names_in_content(content: str) -> Iterator[str]:
         ``content``; duplicate occurrences are yielded once each.
     """
     # use the same boundary rule as MemoriesManager.rename_references_to_memory so the two stay consistent
-    pattern = rf"(?<!{NAME_CHAR_CLASS}){re.escape(MEMORY_REF_PREFIX)}({NAME_CHAR_CLASS}+?)(?!{NAME_CHAR_CLASS})"
+    pattern = rf"(?<!{NAME_CHAR_CLASS}){re.escape(MEMORY_REF_PREFIX)}({NAME_CHAR_CLASS}+?)(\*)?(?!{NAME_CHAR_CLASS})"
     for match in re.finditer(pattern, content):
-        yield match.group(1)
+        name = match.group(1)
+        if match.group(2) is None and not name.endswith(("-", "/")):
+            yield name
 
 
 def find_bare_occurrences(content: str, name: str) -> int:
@@ -369,10 +373,16 @@ class ReferentialIntegrityReport:
     stale_references: list[StaleReference] = field(default_factory=list)
     high_confidence_unmarked_memories: list[UnmarkedReferenceWarning] = field(default_factory=list)
     low_confidence_unmarked_memories: list[UnmarkedReferenceWarning] = field(default_factory=list)
+    unlinked_hub_leaves: list[tuple[str, str]] = field(default_factory=list)
 
     def is_clean(self) -> bool:
         """:return: True iff no stale references and no warnings of any confidence level were found."""
-        return not (self.stale_references or self.high_confidence_unmarked_memories or self.low_confidence_unmarked_memories)
+        return not (
+            self.stale_references
+            or self.high_confidence_unmarked_memories
+            or self.low_confidence_unmarked_memories
+            or self.unlinked_hub_leaves
+        )
 
     def format(self) -> str:
         """:return: a human-readable rendering suitable for CLI display."""
@@ -392,6 +402,12 @@ class ReferentialIntegrityReport:
                     tb.with_line(f"    candidates: {candidates_str}")
                 else:
                     tb.with_line("    candidates: (none above similarity threshold)")
+            tb.with_line("")
+
+        if self.unlinked_hub_leaves:
+            tb.with_line(f"Unlinked hub leaves ({len(self.unlinked_hub_leaves)}):")
+            for hub, leaf in self.unlinked_hub_leaves:
+                tb.with_line(f"  - `mem:{leaf}` is not linked from `{hub}`")
             tb.with_line("")
 
         # unmarked-reference warnings — split exact vs fuzzy near-miss, then by confidence
@@ -521,7 +537,7 @@ class MemoryReferenceAnalyzer:
         self._manager = manager
 
     def validate_referential_integrity(
-        self, include_unmarked: bool = True, include_fuzzy_matching: bool = True
+        self, include_unmarked: bool = True, include_fuzzy_matching: bool = True, include_archived: bool = False
     ) -> ReferentialIntegrityReport:
         """
         Scans every (non-ignored) memory's content for referential integrity issues.
@@ -564,17 +580,19 @@ class MemoryReferenceAnalyzer:
         memories_list = self._manager.list_memories()
         all_names = sorted(set(memories_list.memories) | set(memories_list.read_only_memories))
         read_only_names = set(memories_list.read_only_memories)
-        existing_set = set(all_names)
+        existing_set: set[str] = set(all_names)
+        active_names = all_names if include_archived else [n for n in all_names if not n.startswith(("_archive/", "global/_archive/"))]
         # only existing names that are themselves "memory-name-like" qualify as fuzzy candidates,
         # otherwise short flat names would match arbitrary long prose words via containment
-        high_confidence_names = [n for n in all_names if "/" in n or len(n) >= HIGH_CONFIDENCE_NAME_LENGTH]
+        high_confidence_names = [n for n in active_names if "/" in n or len(n) >= HIGH_CONFIDENCE_NAME_LENGTH]
 
-        for source_name in all_names:
+        for source_name in active_names:
             # content of this memory should not be analyzed regarding stale references
             if source_name == self._manager.MEMORY_MAINTENANCE_NAME:
                 continue
 
-            content = self._manager.load_memory(source_name)
+            raw_content = self._manager.load_memory(source_name)
+            _, content, _ = parse_frontmatter(raw_content)
             if not content:
                 # skip empty memories silently — no references can exist in empty content
                 continue
@@ -600,7 +618,7 @@ class MemoryReferenceAnalyzer:
                 continue
 
             # exact unmarked references: bare occurrences of any existing memory name (except self)
-            for candidate_name in all_names:
+            for candidate_name in active_names:
                 if is_self_reference(source_name, candidate_name):
                     continue
                 # skip candidate names whose basename is an ambiguous common word
@@ -683,6 +701,19 @@ class MemoryReferenceAnalyzer:
                     )
                 )
 
+        active_set = set(active_names)
+        for leaf_name in sorted(active_set):
+            ancestors: list[str] = [
+                candidate for candidate in active_set if candidate != leaf_name and leaf_name.startswith(candidate + "/")
+            ]
+            if not ancestors:
+                continue
+            hub: str = max(ancestors, key=lambda candidate: len(candidate))
+            _, hub_body, _ = parse_frontmatter(self._manager.load_memory(hub))
+            referenced_names = set(iter_referenced_names_in_content(hub_body))
+            if leaf_name not in referenced_names:
+                report.unlinked_hub_leaves.append((hub, leaf_name))
+        report.unlinked_hub_leaves.sort()
         return report
 
     def auto_prefix_bare_references(
@@ -755,7 +786,11 @@ class MemoryReferenceAnalyzer:
             warnings_by_source.setdefault(w.source_memory, []).append(w)
 
         for source_memory, source_warnings in warnings_by_source.items():
-            content = self._manager.load_memory(source_memory)
+            raw_content = self._manager.load_memory(source_memory)
+            _, content, body_start = parse_frontmatter(raw_content)
+            frontmatter_prefix = (
+                raw_content if body_start > 1 and not content else (raw_content[: len(raw_content) - len(content)] if content else "")
+            )
             total_n = 0
             per_target_records: list[AutofixedReference] = []
 
@@ -775,7 +810,7 @@ class MemoryReferenceAnalyzer:
             if total_n > 0:
                 if not dry_run:
                     # use is_tool_context=False so we don't trip read-only protection when --include-read-only is set
-                    self._manager.save_memory(source_memory, content, is_tool_context=False)
+                    self._manager.save_memory(source_memory, frontmatter_prefix + content, is_tool_context=False)
                 report.autofixed.extend(per_target_records)
 
         return report

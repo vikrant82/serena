@@ -7,7 +7,7 @@ import logging
 import platform
 from typing import TYPE_CHECKING, Literal
 
-from serena.memories.memory_manager import MemoryManager
+from serena.memories.memory_manager import MemoryManager, MemoryQueryResult
 from serena.tools import (
     DeleteMemoryTool,
     EditMemoryTool,
@@ -32,7 +32,7 @@ class MemoryList(RepresentableViaRenderer):
     The available memories: `memories` (writable) and `read_only_memories` (e.g. global memories), each a list of names.
     """
 
-    def __init__(self, memories_list: MemoryManager.MemoriesList, renderer: "MemoryListRenderer"):
+    def __init__(self, memories_list: MemoryManager.MemoriesList | MemoryQueryResult, renderer: "MemoryListRenderer"):
         """
         :param memories_list: the list of memories
         :param renderer: the renderer to use for representing the list
@@ -51,6 +51,8 @@ class MemoryList(RepresentableViaRenderer):
 
 class MemoryListRenderer(Renderer[MemoryList]):
     def render(self, obj: MemoryList) -> str:
+        if isinstance(obj.memories_list_, MemoryQueryResult):
+            return obj.memories_list_.rendered
         return self._limit_length(self._to_json(obj.memories_list_.to_dict()))
 
 
@@ -66,27 +68,32 @@ class MemoryApi(FacadeApi):
         return self._get_project().memory_manager
 
     @facade_method(corresponding_tool=ListMemoriesTool)
-    def list_memories(self, topic: str = "") -> MemoryList:
-        """
-        Lists the available memories, optionally filtered by topic.
-
-        :param topic: the topic (prefix of the memory name, e.g. "frontend") to restrict the listing to; empty for all memories
-        :return: the memories
-        """
-        return MemoryList(self._get_memory_manager().list_memories(topic), MemoryListRenderer(self._agent, -1))
+    def list_memories(
+        self,
+        topic: str = "",
+        query: str = "",
+        include_headings: bool = False,
+        sort_by: Literal["auto", "updated", "name", "size"] = "auto",
+        limit: int = 30,
+    ) -> MemoryList:
+        """Lists memories with optional topic, boolean query, metadata, and heading outlines."""
+        result = self._get_memory_manager().query_memories(topic, query, include_headings, sort_by, limit)
+        return MemoryList(result, MemoryListRenderer(self._agent, -1))
 
     @facade_method(corresponding_tool=ReadMemoryTool)
-    def read_memory(self, memory_name: str) -> str:
-        """
-        Reads a memory.
-
-        :param memory_name: the name of the memory
-        :return: the memory's content
-        """
-        return self._get_memory_manager().load_memory(memory_name)
+    def read_memory(self, memory_name: str, section: str = "") -> str:
+        """Reads a memory raw, as an outline, or as an exact heading/line section."""
+        return self._get_memory_manager().read_memory(memory_name, section=section)
 
     @facade_method(can_edit=True, corresponding_tool=WriteMemoryTool)
-    def write_memory(self, memory_name: str, content: str, max_chars: int = -1) -> str:
+    def write_memory(
+        self,
+        memory_name: str,
+        content: str,
+        max_chars: int = -1,
+        tags: list[str] | None = None,
+        description: str | None = None,
+    ) -> str:
         """
         Writes information (about the active project) to a memory.
 
@@ -102,37 +109,41 @@ class MemoryApi(FacadeApi):
         """
         if max_chars == -1:
             max_chars = self._agent.serena_config.default_max_tool_answer_chars
-        if len(content) > max_chars:
-            raise ValueError(
-                f"Content for {memory_name} is too long. Max length is {max_chars} characters. Please make the content shorter."
-            )
-        return self._get_memory_manager().save_memory(memory_name, content, is_tool_context=True)
+        return self._get_memory_manager().save_memory(
+            memory_name,
+            content,
+            is_tool_context=True,
+            max_chars=max_chars,
+            tags=tags,
+            description=description,
+        )
 
     @facade_method(can_edit=True, corresponding_tool=EditMemoryTool)
     def edit_memory(
         self,
         memory_name: str,
-        needle: str,
-        repl: str,
-        mode: Literal["literal", "regex"],
+        needle: str = "",
+        repl: str = "",
+        mode: Literal["literal", "regex", "section", "append"] = "literal",
         allow_multiple_occurrences: bool = False,
+        tags: list[str] | None = None,
+        description: str | None = None,
+        edits: list[dict[str, object]] | None = None,
     ) -> str:
         """
-        Replaces content matching a pattern in a memory.
-
-        :param memory_name: the name of the memory
-        :param needle: the string or regex pattern to search for. In regex mode, be careful to not replace too much!
-            If `mode` is "literal", this string will be matched exactly.
-            If `mode` is "regex", this string will be treated as a regular expression (syntax of Python's `re` module,
-            with the MULTILINE and DOTALL flags enabled).
-        :param repl: the replacement string (verbatim).
-        :param mode: either "literal" or "regex", specifying how the `needle` parameter is to be interpreted.
-        :param allow_multiple_occurrences: whether to allow matching and replacing multiple occurrences.
-            If false and multiple occurrences are found, an error will be raised.
-        :return: a message indicating the result
+        Edit a memory via single needle/repl, atomic multi-hunk edits list, and/or tags/description update.
         """
         return self._get_memory_manager().edit_memory(
-            memory_name, needle, repl, mode, allow_multiple_occurrences, is_tool_context=True, regex_multiline=True
+            memory_name,
+            needle,
+            repl,
+            mode,
+            allow_multiple_occurrences,
+            is_tool_context=True,
+            regex_multiline=True,
+            tags=tags,
+            description=description,
+            edits=edits,
         )
 
     @facade_method(can_edit=True, corresponding_tool=RenameMemoryTool)
